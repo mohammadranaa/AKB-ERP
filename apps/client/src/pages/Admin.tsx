@@ -158,7 +158,7 @@ function ResetForm({ user, onClose, onDone }: { user: any; onClose: () => void; 
 }
 
 // ---------------- Masters ----------------
-type Tab = 'products' | 'locations' | 'sale_points' | 'customer' | 'supplier' | 'transporter' | 'other';
+type Tab = 'agencies' | 'products' | 'locations' | 'sale_points' | 'customer' | 'supplier' | 'transporter' | 'other';
 
 export function Masters() {
   const [tab, setTab] = useState<Tab>('products');
@@ -166,9 +166,9 @@ export function Masters() {
     <>
       <PageHead kicker="Administration" title="Products, locations & parties" sub="Codes are given by the system. Every change is recorded in the audit log with the before and after values." />
       <div style={{ marginBottom: 12 }}>
-        <Seg value={tab} options={[['products', 'Products'], ['locations', 'Locations'], ['sale_points', 'Sale points'], ['customer', 'Customers'], ['supplier', 'Suppliers'], ['transporter', 'Transporters'], ['other', 'Others']]} onChange={setTab} />
+        <Seg value={tab} options={[['agencies', 'Agencies'], ['products', 'Products'], ['locations', 'Locations'], ['sale_points', 'Sale points'], ['customer', 'Customers'], ['supplier', 'Suppliers'], ['transporter', 'Transporters'], ['other', 'Others']]} onChange={setTab} />
       </div>
-      {tab === 'products' ? <Products /> : tab === 'locations' ? <Locations /> : tab === 'sale_points' ? <SalePoints /> : <Parties kind={tab} />}
+      {tab === 'agencies' ? <Agencies /> : tab === 'products' ? <Products /> : tab === 'locations' ? <Locations /> : tab === 'sale_points' ? <SalePoints /> : <Parties kind={tab} />}
     </>
   );
 }
@@ -199,6 +199,7 @@ function Products() {
 
 function ProductForm({ p, onClose, onSaved }: { p: any; onClose: () => void; onSaved: () => void }) {
   const key = useSubmitKey();
+  const { can } = useSession();
   const [f, setF] = useState({
     code: p.code ?? '', nameEn: p.name_en ?? '', nameUr: p.name_ur ?? '', manufacturer: p.manufacturer ?? '', nutrient: p.nutrient ?? '',
     bagKg: String(p.bag_kg ?? 50), floorPrice: p.floor_price ?? '', active: p.active ?? true
@@ -214,7 +215,7 @@ function ProductForm({ p, onClose, onSaved }: { p: any; onClose: () => void; onS
         <Field label="Name (Urdu)"><input className="input urdu" dir="rtl" value={f.nameUr} onChange={s('nameUr')} /></Field>
         <Field label="Nutrient"><input className="input" value={f.nutrient} onChange={s('nutrient')} placeholder="e.g. N 46%" /></Field>
         <Field label="Bag weight (kg)"><input className="input num" value={f.bagKg} onChange={(e) => setF({ ...f, bagKg: e.target.value.replace(/[^\d.]/g, '') })} /></Field>
-        <Field label="Floor price per bag (Rs)" hint="Selling below this needs approval"><input className="input num" value={f.floorPrice} onChange={(e) => setF({ ...f, floorPrice: e.target.value.replace(/[^\d.]/g, '') })} /></Field>
+        <Field label="Floor price per bag (Rs)" hint={can('price.floor') ? 'Selling below this needs approval' : 'Set by the owner only'}><input className="input num" value={f.floorPrice} disabled={!can('price.floor')} onChange={(e) => setF({ ...f, floorPrice: e.target.value.replace(/[^\d.]/g, '') })} /></Field>
         <Field label="Status"><select className="input" value={f.active ? 'y' : 'n'} onChange={(e) => setF({ ...f, active: e.target.value === 'y' })}><option value="y">Active</option><option value="n">Inactive</option></select></Field>
       </div>
       <FormError error={err} />
@@ -297,7 +298,7 @@ function LocationForm({ b, onClose, onSaved }: { b: any; onClose: () => void; on
   );
 }
 
-function Parties({ kind }: { kind: Exclude<Tab, 'products' | 'locations' | 'sale_points'> }) {
+function Parties({ kind }: { kind: Exclude<Tab, 'agencies' | 'products' | 'locations' | 'sale_points'> }) {
   const [q, setQ] = useState('');
   const list = useApi(() => api.get(`/api/parties${qs({ kind: kind === 'other' ? undefined : kind, q })}`), [kind, q]);
   const [edit, setEdit] = useState<any>(null);
@@ -377,6 +378,73 @@ function PartyForm({ p, onClose, onSaved }: { p: any; onClose: () => void; onSav
               salePointId: isCustomer && f.salePointId ? Number(f.salePointId) : null
             };
             if (p.id) await api.put(`/api/parties/${p.id}`, body); else await api.post('/api/parties', body, key.key());
+            key.renew();
+            onSaved();
+            onClose();
+          } catch (e) { setErr(e); }
+        }}>Save</button>
+      </div>
+    </Dialog>
+  );
+}
+
+// ---------------- Agencies (firms) ----------------
+// AKB and its sister concerns each keep their own tax numbers, bank accounts, dealer codes and guarantees.
+function Agencies() {
+  const { can } = useSession();
+  const list = useApi(() => api.get('/api/firms'), []);
+  const [edit, setEdit] = useState<any>(null);
+  return (
+    <Panel title="Agencies" actions={can('firms.manage') && <button className="btn btn-sm btn-primary" onClick={() => setEdit({})}>Add agency</button>} pad={false}>
+      {list.loading && !list.data ? <Loading /> : list.error ? <ErrorBox error={list.error} /> : (
+        <div className="table-wrap">
+          <table className="t">
+            <thead><tr><th>Code</th><th>Name</th><th>NTN</th><th>STRN</th><th>Address</th><th className="num">Dealer codes</th><th className="num">Cash & bank accounts</th><th /></tr></thead>
+            <tbody>
+              {list.data.map((f: any) => (
+                <tr key={f.id} className={f.active ? '' : 'muted'}>
+                  <td>{f.code}</td><td>{f.name}{f.legal_name && f.legal_name !== f.name && <div className="small muted">{f.legal_name}</div>}</td>
+                  <td>{f.ntn ?? '—'}</td><td>{f.strn ?? '—'}</td><td className="small">{f.address ?? '—'}</td>
+                  <td className="num">{f.dealer_codes}</td><td className="num">{f.money_accounts}</td>
+                  <td>{can('firms.manage') && <button className="btn btn-sm" onClick={() => setEdit(f)}>Edit</button>}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {edit && <AgencyForm firm={edit} onClose={() => setEdit(null)} onSaved={list.reload} />}
+    </Panel>
+  );
+}
+
+function AgencyForm({ firm, onClose, onSaved }: { firm: any; onClose: () => void; onSaved: () => void }) {
+  const key = useSubmitKey();
+  const [f, setF] = useState({
+    code: firm.code ?? '', name: firm.name ?? '', legalName: firm.legal_name ?? '', ntn: firm.ntn ?? '', strn: firm.strn ?? '',
+    address: firm.address ?? '', phone: firm.phone ?? '', active: firm.active ?? true
+  });
+  const [err, setErr] = useState<unknown>(null);
+  const s = (k: keyof typeof f) => (e: { target: { value: string } }) => setF({ ...f, [k]: e.target.value });
+  return (
+    <Dialog title={firm.id ? `Edit ${firm.code}` : 'Add agency'} onClose={onClose}>
+      <div className="form-grid">
+        <Field label="Short code" hint={firm.id ? 'Cannot change' : 'e.g. KST, SDT, GFS'}><input className="input" value={f.code} disabled={!!firm.id} onChange={(e) => setF({ ...f, code: e.target.value.toUpperCase().replace(/[^A-Z0-9-]/g, '') })} /></Field>
+        <Field label="Name"><input className="input" value={f.name} onChange={s('name')} /></Field>
+        <Field label="Legal name"><input className="input" value={f.legalName} onChange={s('legalName')} /></Field>
+        <Field label="NTN"><input className="input" value={f.ntn} onChange={s('ntn')} /></Field>
+        <Field label="STRN"><input className="input" value={f.strn} onChange={s('strn')} /></Field>
+        <Field label="Phone"><input className="input" value={f.phone} onChange={s('phone')} /></Field>
+        <Field label="Address"><input className="input" value={f.address} onChange={s('address')} /></Field>
+        <Field label="Status"><select className="input" value={f.active ? 'y' : 'n'} onChange={(e) => setF({ ...f, active: e.target.value === 'y' })}><option value="y">Active</option><option value="n">Inactive</option></select></Field>
+      </div>
+      <FormError error={err} />
+      <div className="dialog-actions">
+        <button className="btn" onClick={onClose}>Cancel</button>
+        <button className="btn btn-primary" disabled={f.code.length < 2 || f.name.trim().length < 2} onClick={async () => {
+          try {
+            const body = { code: f.code, name: f.name.trim(), legalName: f.legalName || null, ntn: f.ntn || null, strn: f.strn || null, address: f.address || null, phone: f.phone || null, active: f.active };
+            if (firm.id) await api.put(`/api/firms/${firm.id}`, body); else await api.post('/api/firms', body, key.key());
             key.renew();
             onSaved();
             onClose();

@@ -72,7 +72,7 @@ export function ChartOfAccounts() {
                     <td style={{ paddingLeft: 10 + depth * 18, fontWeight: a.postable ? 400 : 600 }}>{a.code}</td>
                     <td style={{ fontWeight: a.postable ? 400 : 600 }}>
                       {a.postable && can('ledger.read') ? <Link to={`/ledger/accounts/${a.id}`}>{a.name}</Link> : a.name}
-                      {a.bank_name && <div className="small muted">{a.bank_name}{a.account_no ? ` · ${a.account_no}` : ''}</div>}
+                      {(a.bank_name || a.firm_code) && <div className="small muted">{[a.firm_code, a.bank_name, a.account_no].filter(Boolean).join(' · ')}</div>}
                     </td>
                     <td className="small">{!a.parent_id ? TYPE_LABEL[a.type] : a.postable ? (CONTROL_LABEL[a.control] ?? 'Account') : 'Group'}{!a.active && ' · closed'}</td>
                     <td className="num">{b === 0n ? <span className="muted">—</span> : rs(fromP(signed))}</td>
@@ -111,8 +111,9 @@ function AccountForm({ all, parent, account, onClose, onSaved }: { all: any[]; p
   const [f, setF] = useState({
     code: '', name: account?.name ?? '', postable: true, control: defaultControl as '' | 'cash' | 'bank',
     bankName: account?.bank_name ?? '', branchName: account?.branch_name ?? '', accountTitle: account?.account_title ?? '', accountNo: account?.account_no ?? '',
-    active: account?.active ?? true
+    active: account?.active ?? true, firmId: account?.firm_id ? String(account.firm_id) : ''
   });
+  const firms = useApi(() => api.get('/api/firms'), []);
   const [suggest, setSuggest] = useState('');
   const [err, setErr] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
@@ -151,6 +152,14 @@ function AccountForm({ all, parent, account, onClose, onSaved }: { all: any[]; p
       <div className="form-grid">
         <Field label="Name"><input className="input" autoFocus value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} /></Field>
         {account && <Field label="Status"><select className="input" value={f.active ? 'y' : 'n'} onChange={(e) => setF({ ...f, active: e.target.value === 'y' })}><option value="y">Open</option><option value="n">Closed (no new entries)</option></select></Field>}
+        {(isBank || (account ? account.control === 'cash' : f.control === 'cash')) && (
+          <Field label="Agency" hint="Whose books this account belongs to">
+            <select className="input" value={f.firmId} onChange={(e) => setF({ ...f, firmId: e.target.value })}>
+              <option value="">Main agency</option>
+              {(firms.data ?? []).map((x: any) => <option key={x.id} value={x.id}>{x.code} · {x.name}</option>)}
+            </select>
+          </Field>
+        )}
         {isBank && (
           <>
             <Field label="Bank"><input className="input" value={f.bankName} onChange={(e) => setF({ ...f, bankName: e.target.value })} placeholder="e.g. Meezan Bank" /></Field>
@@ -169,10 +178,10 @@ function AccountForm({ all, parent, account, onClose, onSaved }: { all: any[]; p
           try {
             const bank = isBank ? { bankName: f.bankName.trim(), branchName: f.branchName.trim() || null, accountTitle: f.accountTitle.trim() || null, accountNo: f.accountNo.trim() || null } : null;
             if (account) {
-              await api.put(`/api/accounts/${account.id}`, { name: f.name.trim(), active: f.active, bank }, key.key());
+              await api.put(`/api/accounts/${account.id}`, { name: f.name.trim(), active: f.active, bank, firmId: f.firmId ? Number(f.firmId) : null }, key.key());
               onSaved(`${account.code} saved`);
             } else {
-              const r = await api.post('/api/accounts', { code: f.code || null, name: f.name.trim(), parentId: Number(parentId), postable: f.postable, control: f.control || null, bank }, key.key());
+              const r = await api.post('/api/accounts', { code: f.code || null, name: f.name.trim(), parentId: Number(parentId), postable: f.postable, control: f.control || null, bank, firmId: f.firmId ? Number(f.firmId) : null }, key.key());
               onSaved(`${r.code} ${f.name.trim()} added`);
             }
             key.renew();

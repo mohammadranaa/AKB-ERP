@@ -9,6 +9,7 @@ export function Dashboard() {
   const { me, can } = useSession();
   const { data, error, loading, reload } = useApi(() => api.get('/api/dashboard'), []);
   const payables = useApi(() => (can('purchase.read') ? api.get('/api/purchases/payables') : Promise.resolve(null)), []);
+  const fin = useApi(() => (can('finance.read') ? api.get('/api/finance/overview') : Promise.resolve(null)), []);
   if (loading && !data) return <Loading />;
   if (error) return <ErrorBox error={error} onRetry={reload} />;
   const x = data!;
@@ -46,6 +47,7 @@ export function Dashboard() {
           <Kpi label="Owed to companies" value={rsShort(payables.data.totals.balance)} sub="trade payables, net of advances" to="/purchases" />
           <Kpi label="Company invoices overdue" value={rsShort(payables.data.totals.overdue)} sub="past the due date" warn={toP(payables.data.totals.overdue) > 0n} to="/purchases" />
           <Kpi label="Due to companies in 7 days" value={rsShort(payables.data.totals.due7d)} sub="plan the payments" to="/purchases" />
+          {fin.data && <Kpi label="Finance reminders today" value={String(fin.data.alerts.today)} sub={`${fin.data.alerts.urgent} urgent · net liabilities ${rsShort(fin.data.total.netLiabilities)}`} warn={fin.data.alerts.urgent > 0} to="/finance/alerts" />}
         </div>
       )}
 

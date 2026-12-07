@@ -288,10 +288,18 @@ const TYPE_LABEL: Record<string, string> = { asset: 'Assets', liability: 'Liabil
 export function TrialBalance() {
   const { me } = useSession();
   const [asOf, setAsOf] = useState(me!.businessDate);
-  const tb = useApi(() => api.get(`/api/ledger/trial-balance${qs({ asOf })}`), [asOf]);
+  const [firm, setFirm] = useState('');
+  const firms = useApi(() => api.get('/api/firms'), []);
+  const tb = useApi(() => api.get(`/api/ledger/trial-balance${qs({ asOf, firmId: firm })}`), [asOf, firm]);
   return (
     <>
       <PageHead kicker="Ledger" title="Trial balance" sub="Total debits and credits of every account up to the date chosen. They must always be equal.">
+        <Field label="Agency">
+          <select className="input" value={firm} onChange={(e) => setFirm(e.target.value)}>
+            <option value="">All agencies together</option>
+            {(firms.data ?? []).map((f: any) => <option key={f.id} value={f.id}>{f.code} · {f.name}</option>)}
+          </select>
+        </Field>
         <Field label="As of"><input type="date" className="input" value={asOf} onChange={(e) => setAsOf(e.target.value)} /></Field>
         <button className="btn" onClick={() => window.print()}>Print</button>
       </PageHead>

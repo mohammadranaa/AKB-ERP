@@ -213,7 +213,7 @@ function NewVoucher() {
               <Field label={kind === 'payment' ? (mode === 'cash' ? 'Paid from cash' : 'Paid from') : (mode === 'cash' ? 'Into cash' : 'Into')}>
                 <select className="input" value={moneyId} onChange={(e) => setMoneyId(e.target.value ? Number(e.target.value) : '')}>
                   <option value="">Choose…</option>
-                  {moneyChoices.map((a) => <option key={a.id} value={a.id}>{a.code} {a.name}{a.account_no ? ` · ${a.account_no}` : ''}</option>)}
+                  {moneyChoices.map((a) => <option key={a.id} value={a.id}>{a.code} {a.name}{a.account_no ? ` · ${a.account_no}` : ''}{a.firm_code ? ` · ${a.firm_code}` : ''}</option>)}
                 </select>
               </Field>
               {mode !== 'cash' && (
@@ -433,6 +433,8 @@ export function OpeningVoucher() {
   const [narration, setNarration] = useState('Opening balances');
   const [lines, setLines] = useState<OLine[]>([blankO(), blankO()]);
   const [toEquity, setToEquity] = useState(false);
+  const [firm, setFirm] = useState('');
+  const firms = useApi(() => api.get('/api/firms'), []);
   const [err, setErr] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
   const postable = (accounts.data ?? []).filter((a: any) => a.postable && a.active);
@@ -450,6 +452,12 @@ export function OpeningVoucher() {
           <div className="form-grid">
             <Field label="As at date" hint="Usually the day before the new system starts"><input type="date" className="input" value={date} onChange={(e) => setDate(e.target.value)} /></Field>
             <Field label="Narration"><input className="input" value={narration} onChange={(e) => setNarration(e.target.value)} /></Field>
+            <Field label="Agency" hint="Each agency's opening balances are entered separately">
+              <select className="input" value={firm} onChange={(e) => setFirm(e.target.value)}>
+                <option value="">Main agency</option>
+                {(firms.data ?? []).map((x: any) => <option key={x.id} value={x.id}>{x.code} · {x.name}</option>)}
+              </select>
+            </Field>
           </div>
           <div className="table-wrap">
             <table className="t">
@@ -492,7 +500,7 @@ export function OpeningVoucher() {
               setErr(null);
               try {
                 const r = await api.post('/api/vouchers/opening', {
-                  businessDate: date, narration: narration.trim(), balanceToEquity: td !== tc && toEquity,
+                  businessDate: date, narration: narration.trim(), balanceToEquity: td !== tc && toEquity, firmId: firm ? Number(firm) : null,
                   lines: lines.map((l) => ({ accountId: Number(l.accountId), partyId: l.party?.id ?? null, debit: fromP(toP(l.debit)), credit: fromP(toP(l.credit)), memo: l.memo || null }))
                 }, key.key());
                 key.renew();

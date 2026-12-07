@@ -245,6 +245,7 @@ export function NewOg() {
             <button className="btn btn-primary" disabled={!ready || !preview} onClick={() => setConfirm(true)}>{preview?.needsApproval ? 'Submit for approval' : 'Submit OG'}</button>
           </div>
           {preview?.reasons?.length > 0 && <div className="note note-amber" style={{ marginTop: 12 }}><strong>Needs approval:</strong> {preview.reasons.join(' · ')}</div>}
+          {preview?.warnings?.length > 0 && <div className="note note-amber" style={{ marginTop: 8 }}><strong>Note:</strong> {preview.warnings.join(' · ')}. The sales team manages credit limits, so this does not need approval.</div>}
           {preview?.unpurchasedBags > 0 && <div className="note note-amber" style={{ marginTop: 8 }}>{bags(preview.unpurchasedBags)} bags will be flagged to procurement as unpurchased. This does not block the OG.</div>}
           {previewErr ? <div style={{ marginTop: 8 }}><FormError error={previewErr} /></div> : null}
         </Panel>
@@ -257,6 +258,7 @@ export function NewOg() {
             : `This OG for ${cust?.name_en} (${rs(preview.totalValue)}) is within limits and goes straight to the dispatch queue.`}
           list={[
             ...preview.reasons,
+            ...(preview.warnings ?? []),
             `Collect from: ${loc ? `${loc.code} · ${loc.name_en}` : '—'}`,
             delivery === 'pohnch' ? 'Pohnch: AKB delivers' : 'X: customer collects',
             ...(terms === 'cbd' ? ['Cash: dispatch is held until the full amount is received.'] : [])

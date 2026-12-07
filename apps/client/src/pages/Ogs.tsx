@@ -3,7 +3,8 @@ import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { api, qs } from '../lib/api';
 import { bags, d, dt, rs, tons } from '../lib/format';
 import { useSession } from '../lib/session';
-import { Confirm, Empty, ErrorBox, FulfilmentPill, Loading, PageHead, Panel, PaymentPill, Seg, useApi, useToast } from '../components/ui';
+import { Confirm, Dialog, Empty, ErrorBox, Field, FormError, FulfilmentPill, Loading, PageHead, Panel, PaymentPill, Seg, useApi, useSubmitKey, useToast } from '../components/ui';
+import { amountInput, fromP, toP } from '../lib/money';
 import { DELIVERY_LABEL, DispatchForm, DispatchPhotos, SETTLEMENT_LABEL } from './Dispatch';
 import { KIND_LABEL } from '../components/masters';
 
@@ -81,7 +82,7 @@ export function OgDetail() {
   const money = can('money.read');
   const { data: o, error, loading, reload } = useApi(() => api.get(`/api/ogs/${id}`), [id]);
   const [tab, setTab] = useState<'overview' | 'activity'>('overview');
-  const [dialog, setDialog] = useState<null | 'approve' | 'reject' | 'cancel' | 'dispatch'>(null);
+  const [dialog, setDialog] = useState<null | 'approve' | 'reject' | 'cancel' | 'dispatch' | 'return' | 'discount'>(null);
   const [photosOf, setPhotosOf] = useState<any>(null);
   if (loading && !o) return <Loading />;
   if (error) return <ErrorBox error={error} onRetry={reload} />;
@@ -120,6 +121,12 @@ export function OgDetail() {
         )}
         {['draft', 'submitted', 'approved'].includes(o.status) && Number(o.dispatched_bags) === 0 && can('og.cancel') && (
           <button className="btn" onClick={() => setDialog('cancel')}>Cancel OG</button>
+        )}
+        {o.status === 'approved' && can('og.adjust') && Number(o.dispatched_bags) > 0 && (
+          <button className="btn" onClick={() => setDialog('return')}>Sales return</button>
+        )}
+        {o.status === 'approved' && can('og.adjust') && (
+          <button className="btn" onClick={() => setDialog('discount')}>Rate difference</button>
         )}
         <button className="btn" onClick={() => window.print()}>Print</button>
       </PageHead>
@@ -186,7 +193,7 @@ export function OgDetail() {
                   <tr key={l.id}>
                     <td>{l.name_en} <span className="muted small">· {l.manufacturer}</span>{l.name_ur && <div className="urdu">{l.name_ur}</div>}</td>
                     <td className="num">{bags(l.bags)}<div className="small muted">{tons(l.bags)}</div></td>
-                    <td className="num">{bags(l.dispatched)}</td>
+                    <td className="num">{bags(l.dispatched)}{l.returned > 0 && <div className="small" style={{ color: 'var(--amber-tx)' }}>{bags(l.returned)} returned</div>}</td>
                     {money && <><td className="num">{rs(l.rate)}</td><td className="num">{rs(l.amount)}</td></>}
                   </tr>
                 ))}
@@ -197,6 +204,9 @@ export function OgDetail() {
                     <tr key={`f${x.id}`}><td colSpan={4}>{Number(x.freight_value) > 0 ? 'Freight added to the customer' : 'Freight paid by the customer'} ({x.dispatch_no})</td><td className="num">{Number(x.freight_value) > 0 ? '' : '−'}{rs(Math.abs(Number(x.freight_value)))}</td></tr>
                   ))}
                   {Number(o.discount) > 0 && <tr><td colSpan={4}>Discount</td><td className="num">−{rs(o.discount)}</td></tr>}
+                  {(o.adjustments ?? []).map((a: any) => (
+                    <tr key={`a${a.id}`}><td colSpan={4}>{a.kind === 'return' ? `Sales return ${a.adj_no} · ${bags(a.bags)} bags to ${a.branch_code}` : `Rate difference ${a.adj_no}`} <span className="muted small">({a.reason})</span></td><td className="num">−{rs(a.amount)}</td></tr>
+                  ))}
                   <tr><td colSpan={4}>Total</td><td className="num">{rs(o.total_value)}</td></tr>
                 </tfoot>
               )}
@@ -292,8 +302,103 @@ export function OgDetail() {
         />
       )}
       {dialog === 'dispatch' && <DispatchForm og={o} onClose={() => setDialog(null)} onDone={reload} />}
+      {dialog === 'return' && <ReturnForm og={o} onClose={() => setDialog(null)} onDone={reload} />}
+      {dialog === 'discount' && <DiscountForm og={o} onClose={() => setDialog(null)} onDone={reload} />}
       {photosOf && <DispatchPhotos dispatchId={photosOf.id} title={`Loading photos · ${photosOf.dispatch_no}`} onClose={() => setPhotosOf(null)} />}
     </>
+  );
+}
+
+// Sales return (answer 38): bags come back into a store and the OG is recalculated.
+function ReturnForm({ og, onClose, onDone }: { og: any; onClose: () => void; onDone: () => void }) {
+  const toast = useToast();
+  const key = useSubmitKey();
+  const branches = useApi(() => api.get('/api/branches'), []);
+  const [branchId, setBranchId] = useState(String(og.branch_id));
+  const [reason, setReason] = useState('');
+  const [qty, setQty] = useState<Record<string, string>>({});
+  const [err, setErr] = useState<unknown>(null);
+  const [busy, setBusy] = useState(false);
+  const lines = og.lines.filter((l: any) => Number(l.dispatched) - Number(l.returned ?? 0) > 0);
+  const total = lines.reduce((s: bigint, l: any) => s + toP(l.rate) * BigInt(Number(qty[l.id] || 0)), 0n);
+  const places = (branches.data ?? []).filter((b: any) => b.active && ['godown', 'office', 'sale_point', 'amanat'].includes(b.kind));
+  const bad = lines.some((l: any) => Number(qty[l.id] || 0) > Number(l.dispatched) - Number(l.returned ?? 0));
+  const count = lines.reduce((s: number, l: any) => s + Number(qty[l.id] || 0), 0);
+  return (
+    <Dialog title={`Sales return on ${og.og_no}`} onClose={onClose}>
+      <table className="t">
+        <thead><tr><th>Product</th><th className="num">Can return</th><th className="num">Returning</th></tr></thead>
+        <tbody>
+          {lines.map((l: any) => (
+            <tr key={l.id}>
+              <td>{l.name_en}<div className="small muted">{rs(l.rate)} a bag</div></td>
+              <td className="num">{bags(Number(l.dispatched) - Number(l.returned ?? 0))}</td>
+              <td className="num"><input className="input num" style={{ width: 90 }} value={qty[l.id] ?? ''} onChange={(e) => setQty({ ...qty, [l.id]: e.target.value.replace(/\D/g, '') })} /></td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <div className="form-grid">
+        <Field label="Bags go back to">
+          <select className="input" value={branchId} onChange={(e) => setBranchId(e.target.value)}>
+            {places.map((b: any) => <option key={b.id} value={b.id}>{b.code} · {b.name_en}</option>)}
+          </select>
+        </Field>
+        <Field label="Reason"><input className="input" value={reason} onChange={(e) => setReason(e.target.value)} placeholder="e.g. Wet bags returned by the dealer" /></Field>
+      </div>
+      <div className="totals"><div><span>Credit to {og.customer_name}</span><strong>{rs(fromP(total), { keepZero: true })}</strong></div></div>
+      <FormError error={err} />
+      <div className="dialog-actions">
+        <button className="btn" onClick={onClose}>Cancel</button>
+        <button className="btn btn-primary" disabled={busy || bad || count === 0 || reason.trim().length < 3} onClick={async () => {
+          setBusy(true);
+          setErr(null);
+          try {
+            const r = await api.post(`/api/ogs/${og.id}/returns`, {
+              branchId: Number(branchId), reason: reason.trim(),
+              lines: lines.filter((l: any) => Number(qty[l.id] || 0) > 0).map((l: any) => ({ ogLineId: Number(l.id), bags: Number(qty[l.id]) }))
+            }, key.key());
+            key.renew();
+            toast(`${r.adjNo} recorded · ${bags(count)} bags back in stock`);
+            onDone();
+            onClose();
+          } catch (e) { setErr(e); } finally { setBusy(false); }
+        }}>Record return</button>
+      </div>
+    </Dialog>
+  );
+}
+
+function DiscountForm({ og, onClose, onDone }: { og: any; onClose: () => void; onDone: () => void }) {
+  const toast = useToast();
+  const key = useSubmitKey();
+  const [amount, setAmount] = useState('');
+  const [reason, setReason] = useState('');
+  const [err, setErr] = useState<unknown>(null);
+  const [busy, setBusy] = useState(false);
+  return (
+    <Dialog title={`Rate difference on ${og.og_no}`} onClose={onClose}>
+      <div className="form-grid">
+        <Field label="Amount (Rs)" hint={`OG value ${rs(og.total_value)}`}><input className="input num" autoFocus value={amount} onChange={(e) => setAmount(amountInput(e.target.value))} /></Field>
+        <Field label="Reason"><input className="input" value={reason} onChange={(e) => setReason(e.target.value)} placeholder="e.g. Rate reduced by Rs 20 a bag" /></Field>
+      </div>
+      <div className="small muted">Lowers what {og.customer_name} owes on this OG. Booked to Discounts allowed.</div>
+      <FormError error={err} />
+      <div className="dialog-actions">
+        <button className="btn" onClick={onClose}>Cancel</button>
+        <button className="btn btn-primary" disabled={busy || toP(amount) <= 0n || reason.trim().length < 3} onClick={async () => {
+          setBusy(true);
+          setErr(null);
+          try {
+            const r = await api.post(`/api/ogs/${og.id}/discounts`, { amount: fromP(toP(amount)), reason: reason.trim() }, key.key());
+            key.renew();
+            toast(`${r.adjNo} recorded`);
+            onDone();
+            onClose();
+          } catch (e) { setErr(e); } finally { setBusy(false); }
+        }}>Record</button>
+      </div>
+    </Dialog>
   );
 }
 

@@ -22,8 +22,8 @@ import { Customers, CustomerDetail } from './pages/Customers';
 import { Journals, JournalDetail, NewJournal, TrialBalance, AccountLedger } from './pages/Ledger';
 import { DayClose } from './pages/DayClose';
 import { Users, AuditLog, Masters } from './pages/Admin';
-import { Finance } from './pages/Finance';
-import { CompanyOrders, CompanyOrderDetail, DealerCodes } from './pages/Purchases';
+import { BankCharges, Facilities, FacilityDetail, FinanceAlerts, FinanceOverview, Securities, SecurityDetail } from './pages/Finance';
+import { CompanyOrders, CompanyOrderDetail, DealerCodes, Companies, CompanyLedger } from './pages/Purchases';
 import { Vouchers, NewVoucherPage, VoucherDetail, OpeningVoucher } from './pages/Vouchers';
 import { ChartOfAccounts } from './pages/ChartOfAccounts';
 import { SalesTeam, RepPerformance, EmployeeActivity, EmployeeActivityDetail } from './pages/Team';
@@ -64,6 +64,7 @@ function useNav(): { group: string; items: NavItem[] }[] {
     ] },
     { group: 'Purchases', items: [
       { to: '/purchases', label: 'Company orders', perms: ['purchase.read'] },
+      { to: '/purchases/companies', label: 'Company ledgers', perms: ['purchase.read'] },
       { to: '/purchases/dealer-codes', label: 'Dealer codes', perms: ['purchase.read'] }
     ] },
     { group: 'Accounts', items: [
@@ -79,7 +80,13 @@ function useNav(): { group: string; items: NavItem[] }[] {
       { to: '/ledger/accounts', label: 'Chart of accounts', perms: ['ledger.read', 'accounts.manage'] },
       { to: '/ledger/journals/new', label: 'New journal', perms: ['journal.create'] }
     ] },
-    { group: 'Finance', items: [{ to: '/finance', label: 'Guarantees & banks', perms: ['dashboard.read'] }] },
+    { group: 'Finance', items: [
+      { to: '/finance', label: 'Banks & exposure', perms: ['finance.read'] },
+      { to: '/finance/alerts', label: 'Reminders', perms: ['finance.alerts', 'finance.read'] },
+      { to: '/finance/facilities', label: 'Bank facilities', perms: ['finance.read'] },
+      { to: '/finance/securities', label: 'BGs & securities', perms: ['finance.read'] },
+      { to: '/finance/charges', label: 'Bank charges', perms: ['finance.read'] }
+    ] },
     { group: 'Administration', items: [
       { to: '/admin/users', label: 'Users', perms: ['users.manage'] },
       { to: '/admin/masters', label: 'Products, locations & parties', perms: ['masters.write'] },
@@ -298,7 +305,15 @@ export function App() {
           <Route path="/vouchers/:id" element={<Guard perms={['voucher.create', 'ledger.read']}><VoucherDetail /></Guard>} />
           <Route path="/ledger/accounts" element={<Guard perms={['ledger.read', 'accounts.manage']}><ChartOfAccounts /></Guard>} />
           <Route path="/days" element={<Guard perms={['day.close', 'ledger.read']}><DayClose /></Guard>} />
-          <Route path="/finance" element={<Finance />} />
+          <Route path="/finance" element={<Guard perms={['finance.read']}><FinanceOverview /></Guard>} />
+          <Route path="/finance/alerts" element={<Guard perms={['finance.alerts', 'finance.read']}><FinanceAlerts /></Guard>} />
+          <Route path="/finance/facilities" element={<Guard perms={['finance.read']}><Facilities /></Guard>} />
+          <Route path="/finance/facilities/:id" element={<Guard perms={['finance.read']}><FacilityDetail /></Guard>} />
+          <Route path="/finance/securities" element={<Guard perms={['finance.read']}><Securities /></Guard>} />
+          <Route path="/finance/securities/:id" element={<Guard perms={['finance.read']}><SecurityDetail /></Guard>} />
+          <Route path="/finance/charges" element={<Guard perms={['finance.read']}><BankCharges /></Guard>} />
+          <Route path="/purchases/companies" element={<Guard perms={['purchase.read']}><Companies /></Guard>} />
+          <Route path="/purchases/companies/:id" element={<Guard perms={['purchase.read']}><CompanyLedger /></Guard>} />
           <Route path="/admin/users" element={<Guard perms={['users.manage']}><Users /></Guard>} />
           <Route path="/admin/masters" element={<Guard perms={['masters.write']}><Masters /></Guard>} />
           <Route path="/admin/audit" element={<Guard perms={['audit.read']}><AuditLog /></Guard>} />

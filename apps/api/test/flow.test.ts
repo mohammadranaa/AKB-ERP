@@ -51,11 +51,12 @@ describe('OG approval rules', () => {
     expect((await status(r.body.id)).fulfilment).toBe('Approved');
   });
 
-  it('sends an over-limit, below-floor OG for approval, and the creator cannot approve it', async () => {
+  it('sends a below-floor OG for approval (over-limit is a warning only), and the creator cannot approve it', async () => {
     const r = await sales1('POST', '/api/ogs', og({ customerId: I.parties.C003, lines: [{ productId: I.products['FFC-DAP'], bags: 200, rate: '11000' }] }));
     expect(r.body.status).toBe('submitted');
     expect(r.body.checks.reasons.join(' ')).toMatch(/below the floor price/);
-    expect(r.body.checks.reasons.join(' ')).toMatch(/Credit limit exceeded/);
+    expect(r.body.checks.reasons.join(' ')).not.toMatch(/Credit limit/);
+    expect(r.body.checks.warnings.join(' ')).toMatch(/Credit limit exceeded/);
     // sales cannot approve at all; owner can, but needs a comment
     expect((await sales1('POST', `/api/ogs/${r.body.id}/decide`, { approve: true, comment: 'ok' })).status).toBe(403);
     expect((await owner('POST', `/api/ogs/${r.body.id}/decide`, { approve: true, comment: '' })).status).toBe(400);

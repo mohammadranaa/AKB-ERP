@@ -15,6 +15,7 @@ import { salesRoutes } from './routes/sales.js';
 import { purchaseRoutes } from './routes/purchases.js';
 import { voucherRoutes } from './routes/vouchers.js';
 import { performanceRoutes } from './routes/performance.js';
+import { financeRoutes } from './routes/finance.js';
 import { receiptRoutes } from './routes/receipts.js';
 import { dayRoutes } from './routes/days.js';
 import { dashboardRoutes } from './routes/dashboard.js';
@@ -146,6 +147,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   await app.register(voucherRoutes, { prefix: '/api' });
   await app.register(purchaseRoutes, { prefix: '/api/purchases' });
   await app.register(performanceRoutes, { prefix: '/api/performance' });
+  await app.register(financeRoutes, { prefix: '/api/finance' });
   await app.register(dayRoutes, { prefix: '/api/days' });
   await app.register(dashboardRoutes, { prefix: '/api/dashboard' });
   await app.register(approvalRoutes, { prefix: '/api/approvals' });

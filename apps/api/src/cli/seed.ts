@@ -182,23 +182,88 @@ export async function seed(url: string, opts: { date: string; log?: (s: string) 
     for (const [cust, sp] of [['C001', 'LHR'], ['C003', 'CHS'], ['C005', 'BWP'], ['C006', 'BWP'], ['C007', 'MUL']] as const) {
       await c.query('update parties set sale_point_id = $2 where id = $1', [parties[cust], salePoints[sp]]);
     }
+    // Agencies: each keeps its own dealer codes, bank accounts, facilities and guarantees. Names are made up.
+    await c.query("update firms set legal_name = 'AKB Group (demo)', ntn = '0000001-1', address = 'Demo Road, Sahiwal' where id = $1", [firm]);
+    const firm2 = (await c.query(
+      "insert into firms(code, name, legal_name, ntn, strn, address) values ('AG2','Second Agency (demo)','Second Agency Traders (demo)','0000002-2','00-00-0000-002-02','Demo Market, Okara') returning id"
+    )).rows[0].id;
+    await c.query("update accounts set firm_id = $1 where control in ('cash','bank') and code <> '1202'", [firm]);
+    await c.query("update accounts set firm_id = $1 where code = '1202'", [firm2]);
+
     const dealerCodes: Record<string, number> = {};
-    for (const [key, sup, code, title, district] of [
-      ['FFC-SWL', 'S002', '2130004749', 'FFC SWL CC# 2130004749', 'Sahiwal'],
-      ['FFC-MUL', 'S002', '2130005120', 'FFC MUL CC# 2130005120', 'Multan'],
-      ['FAT-SWL', 'S001', 'FF-88231', 'Fatima SWL FF-88231', 'Sahiwal'],
-      ['ENG-DHK', 'S003', 'EN-40177', 'Engro Daharki EN-40177', 'Ghotki']
+    for (const [key, sup, code, title, district, f] of [
+      ['FFC-SWL', 'S002', '2130004749', 'FFC SWL CC# 2130004749', 'Sahiwal', firm],
+      ['FFC-MUL', 'S002', '2130005120', 'FFC MUL CC# 2130005120', 'Multan', firm],
+      ['FAT-SWL', 'S001', 'FF-88231', 'Fatima SWL FF-88231', 'Sahiwal', firm2],
+      ['ENG-DHK', 'S003', 'EN-40177', 'Engro Daharki EN-40177', 'Ghotki', firm]
     ] as const) {
       dealerCodes[key] = (await c.query(
         'insert into dealer_codes(firm_id, supplier_id, code, title, district, created_by) values ($1,$2,$3,$4,$5,$6) returning id',
-        [firm, parties[sup], code, title, district, users.admin]
+        [f, parties[sup], code, title, district, users.admin]
       )).rows[0].id;
     }
+
+    // Bank facilities and securities given to companies (amounts and numbers are made up).
+    const bank = async (code: string) => (await c.query('select id from banks where code = $1', [code])).rows[0].id as number;
+    const borrowings = (await c.query("select id from accounts where code = '2200'")).rows[0].id;
+    const facilityAccount = async (code: string, name: string, f: number) =>
+      (await c.query("insert into accounts(code, name, type, parent_id, postable, firm_id) values ($1,$2,'liability',$3,true,$4) returning id", [code, name, borrowings, f])).rows[0].id as number;
+    const facility = async (f: number, b: string, kind: string, title: string, limit: string, extra: Record<string, unknown> = {}) => {
+      const r = await c.query(
+        `insert into bank_facilities(firm_id, bank_id, kind, title, offer_letter_ref, sanctioned_limit, account_id, start_date, expiry_date,
+                                     tenor_days, kibor_pct, spread_pct, bg_commission_pct, terms, created_by)
+         values ($1,$2,$3,$4,$5,$6,$7,current_date - 200,current_date + $8::int,$9,$10,$11,$12,$13,$14) returning id`,
+        [f, await bank(b), kind, title, extra.fol ?? null, limit, extra.account ?? null, extra.expiresIn ?? 365, extra.tenor ?? null,
+          extra.kibor ?? null, extra.spread ?? null, extra.commission ?? null, extra.terms ?? null, users.admin]
+      );
+      await c.query("insert into facility_limit_changes(facility_id, effective_date, new_limit, note, created_by) values ($1, current_date - 200, $2, 'Sanctioned', $3)", [r.rows[0].id, limit, users.admin]);
+      return r.rows[0].id as number;
+    };
+    const hblBg = await facility(firm, 'HBL', 'bg_line', 'HBL BG line', '50000000.00', { fol: 'FOL-DEMO-01', expiresIn: 150, commission: '0.2000' });
+    await facility(firm, 'MCB', 'rf', 'MCB Running finance', '20000000.00',
+      { account: await facilityAccount('2201', 'MCB Running finance (AKB)', firm), expiresIn: 25, kibor: '11.5000', spread: '1.5000' });
+    await facility(firm, 'BAHL', 'dcf', 'BAHL DCF', '30000000.00',
+      { account: await facilityAccount('2202', 'BAHL DCF (AKB)', firm), expiresIn: 300, tenor: 30, kibor: '11.5000', spread: '2.0000',
+        terms: 'Company credit 30 days; bank allows up to 60. Early repayment may waive markup.' });
+    const mebBg = await facility(firm2, 'MEBL', 'bg_line', 'Meezan BG line', '10000000.00', { expiresIn: 400, commission: '0.2500' });
+
+    const security = async (vals: Record<string, unknown>) => {
+      const r = await c.query(
+        `insert into securities(firm_id, kind, supplier_id, dealer_code_id, facility_id, bank_id, bank_ref_no, company_ref_no, cheque_pool_no,
+                                drawn_on_account_id, amount, margin_pct, issue_date, expiry_date, credit_days, revolving, commission_pct, created_by)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,current_date - $13::int,current_date + $14::int,$15,true,$16,$17) returning id`,
+        [vals.firm, vals.kind, vals.supplier, vals.dc ?? null, vals.facility ?? null, vals.bank ?? null, vals.ref ?? null, vals.companyRef ?? null,
+          vals.pool ?? null, vals.drawnOn ?? null, vals.amount, vals.margin ?? null, vals.issuedAgo ?? 300, vals.expiresIn ?? null,
+          vals.credit ?? null, vals.commission ?? null, users.admin]
+      );
+      await c.query(
+        "insert into security_events(security_id, kind, event_date, amount, to_dealer_code_id, created_by) values ($1,'issued',current_date - $2::int,$3,$4,$5)",
+        [r.rows[0].id, vals.issuedAgo ?? 300, vals.amount, vals.dc ?? null, users.admin]
+      );
+      return r.rows[0].id as number;
+    };
+    const ffcBg = await security({
+      firm, kind: 'bg', supplier: parties.S002, dc: dealerCodes['FFC-SWL'], facility: hblBg, ref: 'HBL-BG-DEMO-101', companyRef: '24832',
+      pool: '9711', amount: '20000000.00', margin: '10.00', expiresIn: 45, credit: 30, commission: '0.2000'
+    });
+    await c.query(
+      "insert into security_events(security_id, kind, event_date, amount, note, created_by) values ($1,'margin_in',current_date - 299,'2000000.00','Lien of 10% held by the bank',$2)",
+      [ffcBg, users.admin]
+    );
+    await security({
+      firm, kind: 'security_cheque', supplier: parties.S003, dc: dealerCodes['ENG-DHK'], ref: 'CHQ-500101', amount: '5000000.00',
+      drawnOn: (await c.query("select id from accounts where code = '1201'")).rows[0].id, credit: 30, issuedAgo: 60, expiresIn: null
+    });
+    await security({
+      firm: firm2, kind: 'bg', supplier: parties.S001, dc: dealerCodes['FAT-SWL'], facility: mebBg, ref: 'MEB-BG-DEMO-7', amount: '8000000.00',
+      margin: '25.00', expiresIn: 200, credit: 60, issuedAgo: 100
+    });
+
     await c.query(
       `insert into company_orders(order_no, company_order_no, order_date, firm_id, dealer_code_id, supplier_id, product_id, location_id,
-                                  bags, rate, bg_charge_per_bag, credit_days, note, created_by)
-       values (next_doc_no('PO',$1),'CO-77120',$1,$2,$3,$4,$5,$6,2000,'4250.00','12.00',30,'Demo order',$7)`,
-      [opts.date, firm, dealerCodes['FFC-SWL'], parties.S002, products['SONA-U'], branches.SWL, users.admin]
+                                  bags, rate, bg_charge_per_bag, credit_days, note, created_by, security_id)
+       values (next_doc_no('PO',$1),'CO-77120',$1,$2,$3,$4,$5,$6,2000,'4250.00','12.00',30,'Demo order',$7,$8)`,
+      [opts.date, firm, dealerCodes['FFC-SWL'], parties.S002, products['SONA-U'], branches.SWL, users.admin, ffcBg]
     );
 
     await c.query("insert into audit_log(user_id, action, entity, entity_id, detail) values ($1,'seed','database',null,'{\"demo\":true}')", [users.admin]);

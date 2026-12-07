@@ -154,6 +154,9 @@ export async function ledgerRoutes(app: FastifyInstance) {
       if (['receipt', 'dispatch'].includes(e.source_type)) {
         throw rule('Receipts and dispatches are corrected from their own screens so stock and allocations stay in step');
       }
+      if (['sales_return', 'og_discount'].includes(e.source_type)) {
+        throw rule('Returns and discounts moved stock or changed the OG; correct them with a new entry on the OG');
+      }
       const r = await one<{ id: string }>(
         c,
         'insert into reversal_requests(entry_id, reason, requested_by) values ($1,$2,$3) returning id',
@@ -165,17 +168,19 @@ export async function ledgerRoutes(app: FastifyInstance) {
   });
 
   app.get('/trial-balance', { preHandler: requirePerm('ledger.read') }, async (req) => {
-    const q = z.object({ asOf: DateStr.optional() }).parse(req.query);
+    const q = z.object({ asOf: DateStr.optional(), firmId: z.coerce.number().int().optional() }).parse(req.query);
     const asOf = q.asOf ?? app.today();
     return app.read(req, async (c) => {
+      // One agency's books, or all agencies together.
       const rows = await many<{ debit: string; credit: string }>(
         c,
         `select a.id, a.code, a.name, a.type,
                 coalesce(sum(p.debit),0) as debit, coalesce(sum(p.credit),0) as credit,
                 coalesce(sum(p.debit - p.credit),0) as balance
            from accounts a join posted_lines p on p.account_id = a.id and p.business_date <= $1
+          where ($2::int is null or p.firm_id = $2)
           group by a.id order by a.code`,
-        [asOf]
+        [asOf, q.firmId ?? null]
       );
       let td = 0n;
       let tc = 0n;
@@ -183,7 +188,7 @@ export async function ledgerRoutes(app: FastifyInstance) {
         td += toPaisa(r.debit);
         tc += toPaisa(r.credit);
       }
-      return { asOf, rows, totals: { debit: fromPaisa(td), credit: fromPaisa(tc), balanced: td === tc } };
+      return { asOf, firmId: q.firmId ?? null, rows, totals: { debit: fromPaisa(td), credit: fromPaisa(tc), balanced: td === tc } };
     });
   });
 

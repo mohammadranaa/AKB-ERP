@@ -35,6 +35,8 @@ interface Checks {
   totalValue: string;
   bags: number;
   reasons: string[];
+  /** Shown to the user but not sent for approval (credit limit: answer 35, the sales team manages limits). */
+  warnings: string[];
   needsApproval: boolean;
   unpurchasedBags: number;
   lines: { productId: number; bags: number; rate: string; floorPrice: string | null; belowFloor: boolean; available: number; unpurchased: number }[];
@@ -60,6 +62,7 @@ async function computeChecks(c: Db, o: OgInput, excludeOgId: string | null): Pro
   let goods = 0n;
   let bags = 0;
   const reasons: string[] = [];
+  const warnings: string[] = [];
   // Stock check per product (several lines can be the same product).
   const wanted = new Map<number, number>();
   for (const l of o.lines) wanted.set(l.productId, (wanted.get(l.productId) ?? 0) + l.bags);
@@ -110,10 +113,10 @@ async function computeChecks(c: Db, o: OgInput, excludeOgId: string | null): Pro
       after: fromPaisa(after),
       overBy: fromPaisa(over > 0n ? over : 0n)
     };
-    if (over > 0n) reasons.push(`Credit limit exceeded by Rs ${formatPkr(over)}`);
+    if (over > 0n) warnings.push(`Credit limit exceeded by Rs ${formatPkr(over)}`);
   }
   const unpurchasedBags = lines.reduce((s, l) => s + l.unpurchased, 0);
-  return { totalValue: fromPaisa(total), bags, reasons, needsApproval: reasons.length > 0, unpurchasedBags, lines, credit };
+  return { totalValue: fromPaisa(total), bags, reasons, warnings, needsApproval: reasons.length > 0, unpurchasedBags, lines, credit };
 }
 
 function addDays(date: string, days: number): string {
@@ -192,7 +195,8 @@ export async function salesRoutes(app: FastifyInstance) {
       const lines = await many(
         c,
         `select l.id, l.line_no, l.product_id, pr.name_en, pr.name_ur, pr.manufacturer, l.bags, l.rate, l.bags * l.rate as amount,
-                l.floor_price, ld.dispatched
+                l.floor_price, ld.dispatched,
+                coalesce((select sum(al.bags) from og_adjustment_lines al where al.og_line_id = l.id), 0)::int as returned
            from og_lines l join products pr on pr.id = l.product_id join og_line_dispatched ld on ld.og_line_id = l.id
           where l.og_id = $1 order by l.line_no`,
         [id]
@@ -221,6 +225,15 @@ export async function salesRoutes(app: FastifyInstance) {
             [id]
           )
         : [];
+      const adjustments = await many(
+        c,
+        `select a.id, a.adj_no, a.kind, a.business_date, a.amount, a.reason, a.journal_entry_id, b.code as branch_code,
+                u.full_name as created_by_name, a.created_at,
+                (select sum(bags) from og_adjustment_lines al where al.adjustment_id = a.id)::int as bags
+           from og_adjustments a left join branches b on b.id = a.branch_id join users u on u.id = a.created_by
+          where a.og_id = $1 order by a.business_date, a.id`,
+        [id]
+      );
       const activity = await many(
         c,
         `select l.at, l.action, l.detail, u.full_name as user_name from audit_log l left join users u on u.id = l.user_id
@@ -232,6 +245,7 @@ export async function salesRoutes(app: FastifyInstance) {
         lines: lines.map((l) => maskOg(l, showMoney)),
         dispatches: dispatches.map((d) => maskOg(d, showMoney)),
         allocations,
+        adjustments: adjustments.map((a) => maskOg(a, showMoney)),
         activity: showMoney ? activity : activity.map((a) => ({ ...a, detail: null }))
       };
     });
@@ -551,6 +565,107 @@ export async function salesRoutes(app: FastifyInstance) {
         delivery, freightSettlement: b.freightSettlement, photos: photos.length
       });
       return { id: d.id, dispatchNo, gatePassNo: gatePass, entryNo: entry.entryNo, amount: fromPaisa(goods + customerFreight) };
+    });
+  });
+
+  // Sales return against an OG (answer 38): bags come back into a store, the customer is credited at the OG rate,
+  // and the OG's quantity and value are recalculated.
+  app.post('/ogs/:id/returns', { preHandler: requirePerm('og.adjust') }, async (req) => {
+    const { id } = z.object({ id: z.coerce.number().int() }).parse(req.params);
+    const b = z
+      .object({
+        businessDate: DateStr.optional(),
+        branchId: z.number().int(),
+        reason: z.string().trim().min(3, 'Give the reason for the return').max(300),
+        lines: z.array(z.object({ ogLineId: z.number().int(), bags: z.number().int().positive() })).min(1).max(50)
+      })
+      .parse(req.body);
+    const date = b.businessDate ?? app.today();
+    return app.mutate(req, 'og.return', async (c) => {
+      const og = await maybeOne<{ og_no: string; status: string; customer_id: number; customer_name: string }>(
+        c, 'select o.og_no, o.status, o.customer_id, p.name_en as customer_name from ogs o join parties p on p.id = o.customer_id where o.id = $1', [id]);
+      if (!og) throw notFound('OG');
+      if (og.status !== 'approved') throw rule('Returns are recorded on approved OGs only');
+      const loc = await maybeOne<{ kind: string; code: string }>(c, 'select kind, code from branches where id = $1 and active', [b.branchId]);
+      if (!loc || !['godown', 'office', 'sale_point', 'amanat'].includes(loc.kind)) throw rule('Returned bags go back into an AKB store or a customer warehouse (amanat)');
+      const ogLines = await many<{ id: string; product_id: number; rate: string; name_en: string }>(
+        c, 'select l.id, l.product_id, l.rate, p.name_en from og_lines l join products p on p.id = l.product_id where l.og_id = $1', [id]);
+      let total = 0n;
+      const rows: { line: (typeof ogLines)[number]; bags: number }[] = [];
+      for (const rl of b.lines) {
+        const line = ogLines.find((x) => Number(x.id) === rl.ogLineId);
+        if (!line) throw rule('A return line does not belong to this OG');
+        total += toPaisa(line.rate) * BigInt(rl.bags);
+        rows.push({ line, bags: rl.bags });
+      }
+      const adjNo = (await one<{ n: string }>(c, "select next_doc_no('SR', $1) as n", [date])).n;
+      const fid = await firmId(c, config.FIRM_CODE);
+      const bags = rows.reduce((t, r) => t + r.bags, 0);
+      const entry = await postEntry(c, {
+        firmId: fid,
+        businessDate: date,
+        narration: `Sales return ${adjNo} on ${og.og_no}: ${bags} bags from ${og.customer_name} (${b.reason})`,
+        sourceType: 'sales_return',
+        sourceId: adjNo,
+        createdBy: req.user!.id,
+        lines: [
+          { accountId: await accountId(c, ACC.salesReturns), debit: fromPaisa(total), branchId: b.branchId, memo: `${og.og_no} · ${bags} bags` },
+          { accountId: await accountId(c, ACC.receivables), credit: fromPaisa(total), partyId: og.customer_id, branchId: b.branchId, memo: `Return ${adjNo}` }
+        ]
+      });
+      const adj = await one<{ id: string }>(
+        c,
+        `insert into og_adjustments(adj_no, og_id, kind, business_date, branch_id, amount, reason, journal_entry_id, created_by)
+         values ($1,$2,'return',$3,$4,$5,$6,$7,$8) returning id`,
+        [adjNo, id, date, b.branchId, fromPaisa(total), b.reason, entry.id, req.user!.id]
+      );
+      for (const r of rows) {
+        await c.query('insert into og_adjustment_lines(adjustment_id, og_line_id, product_id, bags, rate) values ($1,$2,$3,$4,$5)', [
+          adj.id, r.line.id, r.line.product_id, r.bags, r.line.rate
+        ]);
+        await recordMovement(c, { date, kind: 'sales_return', productId: r.line.product_id, branchId: b.branchId, bags: r.bags, refType: 'sales_return', refId: adjNo, note: og.og_no, userId: req.user!.id });
+      }
+      await audit(c, req.user!.id, 'return', 'og', id, { adjNo, bags, amount: fromPaisa(total), to: loc.code, reason: b.reason, entryNo: entry.entryNo });
+      return { id: adj.id, adjNo, amount: fromPaisa(total), entryNo: entry.entryNo };
+    });
+  });
+
+  // Rate difference given to the dealer on an OG: a discount entry that lowers what the OG is worth.
+  app.post('/ogs/:id/discounts', { preHandler: requirePerm('og.adjust') }, async (req) => {
+    const { id } = z.object({ id: z.coerce.number().int() }).parse(req.params);
+    const b = z
+      .object({ businessDate: DateStr.optional(), amount: Amount, reason: z.string().trim().min(3, 'Give the reason').max(300) })
+      .parse(req.body);
+    const date = b.businessDate ?? app.today();
+    return app.mutate(req, 'og.discount', async (c) => {
+      const og = await maybeOne<{ og_no: string; status: string; customer_id: number; branch_id: number; customer_name: string }>(
+        c, 'select o.og_no, o.status, o.customer_id, o.branch_id, p.name_en as customer_name from ogs o join parties p on p.id = o.customer_id where o.id = $1', [id]);
+      if (!og) throw notFound('OG');
+      if (og.status !== 'approved') throw rule('Discounts are recorded on approved OGs only');
+      const st = await one<{ total_value: string }>(c, 'select total_value from og_status where og_id = $1', [id]);
+      if (toPaisa(b.amount) > toPaisa(st.total_value)) throw rule(`The discount is more than the OG's value of Rs ${formatPkr(st.total_value)}`);
+      const adjNo = (await one<{ n: string }>(c, "select next_doc_no('DN', $1) as n", [date])).n;
+      const fid = await firmId(c, config.FIRM_CODE);
+      const entry = await postEntry(c, {
+        firmId: fid,
+        businessDate: date,
+        narration: `Rate difference ${adjNo} on ${og.og_no} for ${og.customer_name} (${b.reason})`,
+        sourceType: 'og_discount',
+        sourceId: adjNo,
+        createdBy: req.user!.id,
+        lines: [
+          { accountId: await accountId(c, ACC.discounts), debit: b.amount, branchId: og.branch_id, memo: og.og_no },
+          { accountId: await accountId(c, ACC.receivables), credit: b.amount, partyId: og.customer_id, branchId: og.branch_id, memo: `Rate difference ${adjNo}` }
+        ]
+      });
+      const adj = await one<{ id: string }>(
+        c,
+        `insert into og_adjustments(adj_no, og_id, kind, business_date, amount, reason, journal_entry_id, created_by)
+         values ($1,$2,'discount',$3,$4,$5,$6,$7) returning id`,
+        [adjNo, id, date, b.amount, b.reason, entry.id, req.user!.id]
+      );
+      await audit(c, req.user!.id, 'discount', 'og', id, { adjNo, amount: b.amount, reason: b.reason, entryNo: entry.entryNo });
+      return { id: adj.id, adjNo, entryNo: entry.entryNo };
     });
   });
 

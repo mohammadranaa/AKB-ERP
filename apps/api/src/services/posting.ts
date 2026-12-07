@@ -90,7 +90,13 @@ export const ACC = {
   freightRecovered: '4200',
   freightExpense: '5200',
   bankCharges: '5300',
+  markup: '5310',
+  bgCommission: '5320',
+  fedOnCharges: '5330',
   discounts: '5600',
+  salesReturns: '4150',
+  marginMoney: '1600',
+  borrowings: '2200',
   suspense: '9999',
   openingEquity: '3300'
 } as const;

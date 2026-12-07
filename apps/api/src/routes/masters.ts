@@ -49,17 +49,20 @@ const AccountInput = z.object({
   /** false = a group (heading) that other accounts sit under. */
   postable: z.boolean().default(true),
   control: z.enum(['cash', 'bank']).nullish(),
-  bank: BankDetails.nullish()
+  bank: BankDetails.nullish(),
+  /** The agency a cash or bank account belongs to. */
+  firmId: z.number().int().nullish()
 });
 
 const AccountUpdate = z.object({
   name: z.string().trim().min(2).max(150),
   active: z.boolean(),
+  firmId: z.number().int().nullish(),
   bank: BankDetails.nullish()
 });
 
 /** Suggest the next free code under a group: 1200 -> 1201, 1206; 1000 -> 1900; 1101 -> 110101. */
-async function suggestCode(c: import('../db.js').Db, parentId: number): Promise<string> {
+export async function suggestCode(c: import('../db.js').Db, parentId: number): Promise<string> {
   const parent = await one<{ code: string }>(c, 'select code from accounts where id = $1', [parentId]);
   const kids = await many<{ code: string }>(c, "select code from accounts where parent_id = $1 and code ~ '^[0-9]+$'", [parentId]);
   const taken = async (code: string) => !!(await maybeOne(c, 'select 1 from accounts where code = $1', [code]));
@@ -224,6 +227,7 @@ export async function mastersRoutes(app: FastifyInstance) {
 
   app.post('/products', { preHandler: requirePerm('masters.write') }, async (req) => {
     const b = ProductInput.parse(req.body);
+    if (b.floorPrice != null && b.floorPrice !== '' && !can(req.user, 'price.floor')) throw forbidden('Only the owner can set floor prices');
     return app.mutate(req, 'products.create', async (c) => {
       const r = await one<{ id: number }>(
         c,
@@ -240,8 +244,11 @@ export async function mastersRoutes(app: FastifyInstance) {
     const { id } = z.object({ id: z.coerce.number().int() }).parse(req.params);
     const b = ProductInput.parse(req.body);
     return app.mutate(req, 'products.update', async (c) => {
-      const before = await maybeOne(c, 'select * from products where id = $1', [id]);
+      const before = await maybeOne<{ floor_price: string | null }>(c, 'select * from products where id = $1', [id]);
       if (!before) throw notFound('Product');
+      const newFloor = b.floorPrice == null || b.floorPrice === '' ? null : toPaisa(String(b.floorPrice));
+      const oldFloor = before.floor_price == null ? null : toPaisa(before.floor_price);
+      if (newFloor !== oldFloor && !can(req.user, 'price.floor')) throw forbidden('Only the owner can change floor prices');
       await c.query(
         `update products set code=$2, name_en=$3, name_ur=$4, manufacturer=$5, nutrient=$6, bag_kg=$7, floor_price=$8, active=$9 where id=$1`,
         [id, b.code, b.nameEn, b.nameUr ?? null, b.manufacturer, b.nutrient ?? null, b.bagKg, b.floorPrice ?? null, b.active]
@@ -326,8 +333,8 @@ export async function mastersRoutes(app: FastifyInstance) {
     app.read(req, (c) =>
       many(
         c,
-        `select a.*, b.bank_name, b.account_no, b.account_title
-           from accounts a left join bank_accounts b on b.account_id = a.id order by a.code`
+        `select a.*, b.bank_name, b.account_no, b.account_title, b.branch_name, f.code as firm_code, f.name as firm_name
+           from accounts a left join bank_accounts b on b.account_id = a.id left join firms f on f.id = a.firm_id order by a.code`
       )
     )
   );
@@ -353,8 +360,8 @@ export async function mastersRoutes(app: FastifyInstance) {
       if (same) throw rule(`${same.code} ${b.name} already exists under ${parent.code}`);
       const r = await one<{ id: number }>(
         c,
-        'insert into accounts(code, name, type, parent_id, postable, control) values ($1,$2,$3,$4,$5,$6) returning id',
-        [code, b.name, parent.type, parent.id, b.postable, control]
+        'insert into accounts(code, name, type, parent_id, postable, control, firm_id) values ($1,$2,$3,$4,$5,$6,$7) returning id',
+        [code, b.name, parent.type, parent.id, b.postable, control, b.firmId ?? null]
       );
       if (b.bank) {
         await c.query('insert into bank_accounts(account_id, bank_name, branch_name, account_title, account_no) values ($1,$2,$3,$4,$5)', [
@@ -378,7 +385,7 @@ export async function mastersRoutes(app: FastifyInstance) {
         const kids = await maybeOne(c, 'select 1 from accounts where parent_id = $1 and active', [id]);
         if (kids) throw rule('Close the accounts under this group first');
       }
-      await c.query('update accounts set name = $2, active = $3 where id = $1', [id, b.name, b.active]);
+      await c.query('update accounts set name = $2, active = $3, firm_id = coalesce($4, firm_id) where id = $1', [id, b.name, b.active, b.firmId ?? null]);
       if (b.bank) {
         await c.query(
           `insert into bank_accounts(account_id, bank_name, branch_name, account_title, account_no) values ($1,$2,$3,$4,$5)
@@ -444,12 +451,65 @@ export async function mastersRoutes(app: FastifyInstance) {
     app.read(req, (c) =>
       many(
         c,
-        `select a.id, a.code, a.name, a.control, b.bank_name, b.account_no
-           from accounts a left join bank_accounts b on b.account_id = a.id
+        `select a.id, a.code, a.name, a.control, b.bank_name, b.account_no, a.firm_id, f.code as firm_code
+           from accounts a left join bank_accounts b on b.account_id = a.id left join firms f on f.id = a.firm_id
           where a.control in ('cash','bank') and a.active and a.postable order by a.control desc, a.code`
       )
     )
   );
+
+  // ---------------- Agencies (firms) ----------------
+  app.get('/firms', { preHandler: requirePerm('masters.read', 'finance.read', 'purchase.read') }, async (req) =>
+    app.read(req, (c) =>
+      many(
+        c,
+        `select f.id, f.code, f.name, f.legal_name, f.ntn, f.strn, f.address, f.phone, f.active,
+                (select count(*) from dealer_codes d where d.firm_id = f.id)::int as dealer_codes,
+                (select count(*) from accounts a where a.firm_id = f.id and a.control in ('cash','bank'))::int as money_accounts
+           from firms f order by f.id`
+      )
+    )
+  );
+
+  const FirmInput = z.object({
+    code: z.string().trim().toUpperCase().regex(/^[A-Z0-9-]{2,12}$/, 'Use 2 to 12 capital letters or digits'),
+    name: z.string().trim().min(2).max(120),
+    legalName: z.string().trim().max(200).nullish(),
+    ntn: z.string().trim().max(30).nullish(),
+    strn: z.string().trim().max(30).nullish(),
+    address: z.string().trim().max(300).nullish(),
+    phone: z.string().trim().max(40).nullish(),
+    active: z.boolean().default(true)
+  });
+
+  app.post('/firms', { preHandler: requirePerm('firms.manage') }, async (req) => {
+    const b = FirmInput.parse(req.body);
+    return app.mutate(req, 'firms.create', async (c) => {
+      if (await maybeOne(c, 'select 1 from firms where code = $1', [b.code])) throw rule(`Agency code ${b.code} is already used`);
+      const r = await one<{ id: number }>(
+        c,
+        'insert into firms(code, name, legal_name, ntn, strn, address, phone, active) values ($1,$2,$3,$4,$5,$6,$7,$8) returning id',
+        [b.code, b.name, b.legalName ?? null, b.ntn ?? null, b.strn ?? null, b.address ?? null, b.phone ?? null, b.active]
+      );
+      await audit(c, req.user!.id, 'create', 'firm', r.id, b);
+      return { id: r.id };
+    });
+  });
+
+  app.put('/firms/:id', { preHandler: requirePerm('firms.manage') }, async (req) => {
+    const { id } = z.object({ id: z.coerce.number().int() }).parse(req.params);
+    const b = FirmInput.parse(req.body);
+    return app.mutate(req, 'firms.update', async (c) => {
+      const before = await maybeOne<{ code: string }>(c, 'select * from firms where id = $1', [id]);
+      if (!before) throw notFound('Agency');
+      if (before.code !== b.code) throw rule('The agency code cannot change; it is used in the books');
+      await c.query('update firms set name=$2, legal_name=$3, ntn=$4, strn=$5, address=$6, phone=$7, active=$8 where id=$1', [
+        id, b.name, b.legalName ?? null, b.ntn ?? null, b.strn ?? null, b.address ?? null, b.phone ?? null, b.active
+      ]);
+      await audit(c, req.user!.id, 'update', 'firm', id, { before, after: b });
+      return { id };
+    });
+  });
 
   app.get('/users/reps', { preHandler: requirePerm('masters.read') }, async (req) =>
     app.read(req, (c) =>

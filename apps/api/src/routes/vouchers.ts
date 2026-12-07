@@ -60,7 +60,9 @@ const OpeningInput = z.object({
     .min(1)
     .max(500),
   /** Put any difference to Opening equity (3300) instead of refusing an unbalanced voucher. */
-  balanceToEquity: z.boolean().default(false)
+  balanceToEquity: z.boolean().default(false),
+  /** Which agency's books these balances belong to. */
+  firmId: z.number().int().nullish()
 });
 
 /** Decode an upload and confirm the bytes really are the type claimed. */
@@ -96,12 +98,13 @@ interface AccountRow {
   postable: boolean;
   active: boolean;
   parent_code: string | null;
+  firm_id: number | null;
 }
 
 async function loadAccount(c: Db, id: number): Promise<AccountRow> {
   const a = await maybeOne<AccountRow>(
     c,
-    `select a.id, a.code, a.name, a.type, a.control, a.postable, a.active, p.code as parent_code
+    `select a.id, a.code, a.name, a.type, a.control, a.postable, a.active, p.code as parent_code, a.firm_id
        from accounts a left join accounts p on p.id = a.parent_id where a.id = $1`,
     [id]
   );
@@ -254,7 +257,8 @@ export async function voucherRoutes(app: FastifyInstance) {
         });
       }
       const amount = fromPaisa(total);
-      const fid = await firmId(c, config.FIRM_CODE);
+      // The voucher belongs to the agency whose cash or bank account it uses.
+      const fid = money.firm_id ?? (await firmId(c, config.FIRM_CODE));
       const ref = b.referenceNo ? ` (${b.mode.toUpperCase()} ${b.referenceNo})` : '';
       const entry = await postEntry(c, {
         firmId: fid,
@@ -346,7 +350,7 @@ export async function voucherRoutes(app: FastifyInstance) {
             : { accountId: eq, partyId: null, branchId: null, debit: fromPaisa(cr - d), credit: '0.00', memo: 'Balancing figure' }
         );
       }
-      const fid = await firmId(c, config.FIRM_CODE);
+      const fid = b.firmId ?? (await firmId(c, config.FIRM_CODE));
       const e = await postEntry(c, {
         firmId: fid,
         businessDate: b.businessDate,

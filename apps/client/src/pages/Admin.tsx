@@ -4,6 +4,7 @@ import { dt, rs } from '../lib/format';
 import { useSession } from '../lib/session';
 import { Confirm, Dialog, Empty, ErrorBox, Field, FormError, Loading, PageHead, Panel, Seg, useApi, useSubmitKey, useToast } from '../components/ui';
 import { uuid } from '../lib/uuid';
+import { AddPracticeOgs } from '../components/practice';
 import { useInfo } from '../lib/info';
 import { KIND_LABEL, NewLocationDialog } from '../components/masters';
 
@@ -593,7 +594,8 @@ function TrialReset() {
       <Panel title="Trial data">
         <div className="stack">
           <div>This is a practice system. Resetting deletes every OG, receipt, entry and user added during the trial and starts again from the demo data. Everyone is signed out.</div>
-          <div><button className="btn btn-danger" onClick={() => setAsk(true)}>Reset trial data</button></div>
+          <div>To give the logistics team more to practise on without losing their work, add another round of made-up OGs ready to dispatch.</div>
+          <div className="row"><AddPracticeOgs /><button className="btn btn-danger" onClick={() => setAsk(true)}>Reset trial data</button></div>
         </div>
       </Panel>
       {ask && (

@@ -361,3 +361,44 @@ describe('year-end closing', () => {
   });
 });
 
+
+describe('practice OGs (trial system)', () => {
+  it('are only added on a practice system', async () => {
+    expect((await owner('POST', '/api/trial/practice-ogs', {})).status).toBe(403);
+    expect((await sales2('POST', '/api/trial/practice-ogs', {})).status).toBe(403);
+  });
+
+  it('make OGs that can all be dispatched, with BG-backed company orders behind them', async () => {
+    const { default: pg } = await import('pg');
+    const { OWNER_URL } = await import('./env.js');
+    const { addPracticeData } = await import('../src/cli/practice.js');
+    const c = new pg.Client({ connectionString: OWNER_URL });
+    await c.connect();
+    try {
+      await c.query('begin');
+      const r = await addPracticeData(c, today);
+      expect(r.ogs.length).toBeGreaterThanOrEqual(10);
+      expect(r.companyOrders.length).toBe(3);
+      const st = (await c.query(
+        `select o.status, count(*)::int as n from ogs o where o.og_no = any($1) group by o.status order by o.status`, [r.ogs])).rows;
+      expect(st.find((x: any) => x.status === 'submitted').n).toBe(2);
+      // Nothing is committed beyond what is in stock, so every approved one can go out in full.
+      const short = (await c.query(
+        `select c.product_id, c.branch_id from (select product_id, branch_id, sum(bags) as bags from stock_committed group by 1, 2) c
+           left join stock_on_hand h on h.product_id = c.product_id and h.branch_id = c.branch_id
+          where c.bags > coalesce(h.bags, 0)`)).rows;
+      expect(short).toEqual([]);
+      // Sources include the company plant and the customer's warehouse; the company orders sit on the BGs.
+      const kinds = (await c.query(
+        `select distinct b.kind from ogs o join branches b on b.id = o.branch_id where o.og_no = any($1)`, [r.ogs])).rows.map((x: any) => x.kind);
+      expect(kinds).toEqual(expect.arrayContaining(['godown', 'company_site', 'amanat']));
+      const backed = (await c.query(
+        `select count(*)::int as n from company_orders o join company_order_status s on s.company_order_id = o.id
+          where o.order_no = any($1) and o.security_id is not null and s.invoiced_bags = o.bags and s.received_bags = o.bags`, [r.companyOrders])).rows[0];
+      expect(backed.n).toBe(3);
+    } finally {
+      await c.query('rollback');
+      await c.end();
+    }
+  });
+});

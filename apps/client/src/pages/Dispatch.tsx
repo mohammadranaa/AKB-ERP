@@ -3,6 +3,7 @@ import { Link, useParams } from 'react-router-dom';
 import { api } from '../lib/api';
 import { bags, d, dt, rs, tons } from '../lib/format';
 import { compressPhoto, type PhotoUpload } from '../lib/photo';
+import { AddPracticeOgs } from '../components/practice';
 import { Dialog, Empty, ErrorBox, Field, FormError, Loading, PageHead, Panel, PaymentPill, useApi, useSubmitKey, useToast } from '../components/ui';
 
 export function DispatchQueue() {
@@ -15,7 +16,9 @@ export function DispatchQueue() {
   for (const o of data) { const k = `${o.branch_code} · ${o.location_name}`; byBranch.set(k, [...(byBranch.get(k) ?? []), o]); }
   return (
     <>
-      <PageHead kicker="Distribution" title="Dispatch queue" sub={`${data.length} approved OGs waiting`} />
+      <PageHead kicker="Distribution" title="Dispatch queue" sub={`${data.length} approved OGs waiting`}>
+        <AddPracticeOgs onDone={() => void reload()} primary={data.length === 0} />
+      </PageHead>
       {data.length === 0 && <Panel><Empty>Nothing waiting to be dispatched.</Empty></Panel>}
       <div className="stack">
         {[...byBranch.entries()].map(([branch, ogs]) => (

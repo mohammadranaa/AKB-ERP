@@ -28,7 +28,7 @@ export async function trialInit(url: string, log = console.log) {
   } finally {
     await c.end();
   }
-  await seed(url, { date: today(), log, password: process.env.TRIAL_PASSWORD || undefined });
+  await seed(url, { date: today(), log, password: process.env.TRIAL_PASSWORD || undefined, practice: true });
 }
 
 /** Drop every table and start again from demo data. */

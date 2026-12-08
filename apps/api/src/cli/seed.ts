@@ -3,6 +3,7 @@
 import pg from 'pg';
 import { hashPassword } from '../auth.js';
 import { loadDotEnv } from '../env-file.js';
+import { addPracticeData } from './practice.js';
 
 loadDotEnv();
 
@@ -21,7 +22,7 @@ export const DEMO_USERS = [
   { username: 'admin', fullName: 'Demo Admin', role: 'admin' }
 ] as const;
 
-export async function seed(url: string, opts: { date: string; log?: (s: string) => void; password?: string } = { date: '2026-10-01' }) {
+export async function seed(url: string, opts: { date: string; log?: (s: string) => void; password?: string; practice?: boolean } = { date: '2026-10-01' }) {
   const log = opts.log ?? console.log;
   if (process.env.NODE_ENV === 'production' && process.env.TRIAL_MODE !== 'true') throw new Error('Refusing to load demo data in production');
   const c = new pg.Client({ connectionString: url });
@@ -267,6 +268,11 @@ export async function seed(url: string, opts: { date: string; log?: (s: string) 
     );
 
     await c.query("insert into audit_log(user_id, action, entity, entity_id, detail) values ($1,'seed','database',null,'{\"demo\":true}')", [users.admin]);
+    // Practice OGs and BG-backed company orders, for the trial and local copies (not the test database).
+    if (opts.practice) {
+      const p = await addPracticeData(c, opts.date);
+      log(`Added ${p.ogs.length} practice OGs and ${p.companyOrders.length} practice company orders`);
+    }
     await c.query('commit');
     log(`Seeded demo data. Sign in as owner / ${opts.password ? '(the trial password)' : DEMO_PASSWORD} (other users: ${DEMO_USERS.map((u) => u.username).join(', ')})`);
     return { firm, branches, users, products, parties, banks };
@@ -289,7 +295,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     process.exit(1);
   }
   const date = process.env.SEED_DATE ?? new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Karachi' }).format(new Date());
-  seed(url, { date }).catch((e) => {
+  seed(url, { date, practice: true }).catch((e) => {
     console.error(e.message);
     process.exit(1);
   });

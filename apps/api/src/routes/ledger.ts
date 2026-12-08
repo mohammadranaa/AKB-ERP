@@ -157,6 +157,13 @@ export async function ledgerRoutes(app: FastifyInstance) {
       if (['sales_return', 'og_discount'].includes(e.source_type)) {
         throw rule('Returns and discounts moved stock or changed the OG; correct them with a new entry on the OG');
       }
+      if (['closing', 'bg_clearance'].includes(e.source_type)) {
+        throw rule('Year-end closings and BG clearances are corrected with a journal entry, not reversed');
+      }
+      if (e.source_type === 'transfer') {
+        const ia = await maybeOne(c, 'select 1 from fund_transfers where (from_entry_id = $1 or to_entry_id = $1) and to_entry_id is not null', [id]);
+        if (ia) throw rule('A transfer between agencies has an entry in each agency; correct it with a transfer back');
+      }
       const r = await one<{ id: string }>(
         c,
         'insert into reversal_requests(entry_id, reason, requested_by) values ($1,$2,$3) returning id',

@@ -114,7 +114,7 @@ describe('company orders', () => {
       allocations: [{ companyOrderId: id, amount: '1000000' }], attachment: { mime: 'image/png', data: PNG }
     });
     expect(pay.status).toBe(200);
-    expect(pay.body.entryNo).toMatch(/^CPV-2627-\d{5}$/);
+    expect(pay.body.entryNo).toMatch(/^BPV-2627-\d{5}$/); // paid from a bank account
 
     d = await procure('GET', `/api/purchases/orders/${id}`);
     expect(d.body.invoiced_bags).toBe(600);

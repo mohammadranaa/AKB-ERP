@@ -734,7 +734,7 @@ export function SecurityDetail() {
   const { id } = useParams();
   const { can } = useSession();
   const s = useApi(() => api.get(`/api/finance/securities/${id}`), [id]);
-  const [dialog, setDialog] = useState<null | 'edit' | 'event' | 'charge'>(null);
+  const [dialog, setDialog] = useState<null | 'edit' | 'event' | 'charge' | 'clear'>(null);
   if (s.loading && !s.data) return <Loading />;
   if (s.error) return <ErrorBox error={s.error} onRetry={s.reload} />;
   const x = s.data;
@@ -745,6 +745,7 @@ export function SecurityDetail() {
         sub={<>{x.dealer_code ? `Dealer code ${x.dealer_code}${x.district ? ` (${x.district})` : ''}` : 'No dealer code yet'}{x.bank_name ? ` · ${x.bank_name}` : ''}{x.facility_title ? ` · under ${x.facility_title}` : ''} · <span className={`chip ${STATUS_CLS[x.status] ?? ''}`}>{x.status}</span></>}>
         {manage && <button className="btn" onClick={() => setDialog('edit')}>Edit details</button>}
         {manage && x.kind === 'bg' && <button className="btn" onClick={() => setDialog('charge')}>Record commission</button>}
+        {manage && x.orders.length > 0 && <button className="btn" onClick={() => setDialog('clear')}>BG clearance</button>}
         {manage && <button className="btn btn-primary" onClick={() => setDialog('event')}>Record change</button>}
       </PageHead>
       <div className="grid4" style={{ marginBottom: 16 }}>
@@ -765,6 +766,13 @@ export function SecurityDetail() {
             <div><div className="muted">Margin</div>{x.margin_pct ? `${x.margin_pct}% = ${rs(x.margin_expected)}` : '—'} · held {rs(x.margin_held, { keepZero: true })}</div>
             {x.commission_pct && <div><div className="muted">Commission</div>{x.commission_pct}% a quarter</div>}
             {x.bg_charge_per_bag && <div><div className="muted">BG charges per bag</div>{rs(x.bg_charge_per_bag)}</div>}
+            {x.commission && (
+              <div>
+                <div className="muted">Bank commission (from the slabs)</div>
+                {x.commission.firstQuarterPct}% first quarter = {rs(x.commission.firstQuarter)}, then {x.commission.nextQuarterPct}% = {rs(x.commission.nextQuarter)} a quarter
+                <div className="muted">{x.commission.quarters} quarter{x.commission.quarters > 1 ? 's' : ''} to expiry: about {rs(x.commission.total)}</div>
+              </div>
+            )}
           </div>
           {x.terms && <p className="small" style={{ whiteSpace: 'pre-wrap', marginBottom: 0 }}>{x.terms}</p>}
         </Panel>
@@ -809,10 +817,29 @@ export function SecurityDetail() {
           )}
         </Panel>
         <ChargesTable rows={x.charges} />
+        {x.clearances?.length > 0 && (
+          <Panel title="BG clearances" pad={false}>
+            <table className="t">
+              <thead><tr><th>Clearance</th><th>Date</th><th>Terms</th><th className="num">Company charges</th><th className="num">Bank charges</th><th className="num">FED</th><th className="num">Total cost</th><th>Voucher</th></tr></thead>
+              <tbody>
+                {x.clearances.map((k: any) => (
+                  <tr key={k.id}>
+                    <td>{k.clearance_no}{k.note && <div className="small muted">{k.note}</div>}</td><td>{d(k.clearance_date)}</td>
+                    <td className="small">{k.days_limit} days, then Rs {Number(k.over_rate)} a bag a day</td>
+                    <td className="num">{rs(k.supplier_charges, { keepZero: true })}</td><td className="num">{rs(k.bank_charges, { keepZero: true })}</td>
+                    <td className="num">{rs(k.fed_charges, { keepZero: true })}</td><td className="num"><strong>{rs(k.total, { keepZero: true })}</strong></td>
+                    <td>{k.entry_no ?? '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </Panel>
+        )}
       </div>
       {dialog === 'edit' && <SecurityForm security={x} onClose={() => setDialog(null)} onSaved={() => void s.reload()} />}
       {dialog === 'event' && <EventForm security={x} onClose={() => setDialog(null)} onSaved={() => void s.reload()} />}
       {dialog === 'charge' && <ChargeForm init={{ securityId: x.id, kind: 'bg_commission' }} security={x} onClose={() => setDialog(null)} onSaved={() => void s.reload()} />}
+      {dialog === 'clear' && <ClearanceForm security={x} onClose={() => setDialog(null)} onSaved={() => void s.reload()} />}
     </>
   );
 }
@@ -927,5 +954,146 @@ export function BankCharges() {
         </>
       )}
     </>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// BG clearance (EduSoft "BG Clearance"): the company's late-payment charges on each invoice the BG carried
+// (days past the allowed days x over-rate per bag per day), with the bank's charges and FED: the total cost of the BG.
+function ClearanceForm({ security, onClose, onSaved }: { security: any; onClose: () => void; onSaved: () => void }) {
+  const { me } = useSession();
+  const toast = useToast();
+  const key = useSubmitKey();
+  const [f, setF] = useState({ clearanceDate: me!.businessDate, daysLimit: String(security.credit_days ?? 30), overRate: '', note: '' });
+  const ready = /^\d+$/.test(f.daysLimit) && /^\d+(\.\d{1,4})?$/.test(f.overRate || '0');
+  const pv = useApi(
+    () => (ready ? api.get(`/api/finance/securities/${security.id}/clearance-preview${qs({ clearanceDate: f.clearanceDate, daysLimit: f.daysLimit, overRate: f.overRate || '0' })}`) : Promise.resolve(null)),
+    [f.clearanceDate, f.daysLimit, f.overRate]
+  );
+  const [err, setErr] = useState<unknown>(null);
+  const [busy, setBusy] = useState(false);
+  const x = pv.data;
+  return (
+    <Dialog title={`BG clearance · ${security.bank_ref_no ?? security.supplier_name}`} onClose={onClose} wide>
+      <div className="form-grid">
+        <Field label="Clearance date"><input type="date" className="input" value={f.clearanceDate} max={me!.businessDate} onChange={(e) => setF({ ...f, clearanceDate: e.target.value })} /></Field>
+        <Field label="Days allowed by the company"><input className="input num" value={f.daysLimit} onChange={(e) => setF({ ...f, daysLimit: e.target.value.replace(/\D/g, '') })} /></Field>
+        <Field label="Over-rate (Rs per bag per day)"><input className="input num" value={f.overRate} placeholder="0" onChange={(e) => setF({ ...f, overRate: e.target.value.replace(/[^\d.]/g, '') })} /></Field>
+        <Field label="Note (optional)"><input className="input" value={f.note} onChange={(e) => setF({ ...f, note: e.target.value })} /></Field>
+      </div>
+      {pv.loading && !x ? <Loading /> : pv.error ? <ErrorBox error={pv.error} /> : x && (
+        <>
+          {x.since && <div className="small muted" style={{ margin: '8px 0' }}>Invoices and bank charges since the last clearance on {d(x.since)}.</div>}
+          {!x.lines.length ? <Empty>No invoices on this security since its last clearance.</Empty> : (
+            <table className="t" style={{ marginTop: 8 }}>
+              <thead><tr><th>Invoice</th><th>Order</th><th>Invoice date</th><th className="num">Bags</th><th className="num">Days</th><th className="num">Chargeable</th><th className="num">Charges</th></tr></thead>
+              <tbody>
+                {x.lines.map((l: any) => (
+                  <tr key={l.invoice_id}><td>{l.invoice_no}</td><td>{l.order_no}{l.company_order_no && <div className="small muted">CO {l.company_order_no}</div>}</td><td>{d(l.invoice_date)}</td>
+                    <td className="num">{l.bags}</td><td className="num">{l.days}</td><td className="num">{l.chargeable_days}</td><td className="num">{rs(l.amount, { keepZero: true })}</td></tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+          <div className="totals">
+            <div><span>Company late-payment charges</span><strong>{rs(x.supplierCharges, { keepZero: true })}</strong></div>
+            <div><span>Bank charges booked on this BG</span><strong>{rs(x.bankCharges, { keepZero: true })}</strong></div>
+            <div><span>FED</span><strong>{rs(x.fedCharges, { keepZero: true })}</strong></div>
+            <div><span>Total cost</span><strong>{rs(x.total, { keepZero: true })}</strong></div>
+          </div>
+          {toP(x.supplierCharges) > 0n && <div className="note small">Posts a JV: Dr 5340 Company late-payment charges · Cr {security.supplier_name}. Bank charges and FED were already posted when recorded.</div>}
+        </>
+      )}
+      <FormError error={err} />
+      <div className="dialog-actions">
+        <button className="btn" onClick={onClose}>Cancel</button>
+        <button className="btn btn-primary" disabled={busy || !ready || !x?.lines.length} onClick={async () => {
+          setBusy(true);
+          setErr(null);
+          try {
+            const r = await api.post(`/api/finance/securities/${security.id}/clearances`, { clearanceDate: f.clearanceDate, daysLimit: Number(f.daysLimit), overRate: f.overRate || '0', note: f.note || null }, key.key());
+            key.renew();
+            toast(`${r.clearanceNo}: total cost ${rs(r.total)}`);
+            onSaved();
+            onClose();
+          } catch (e) { setErr(e); } finally { setBusy(false); }
+        }}>Record clearance</button>
+      </div>
+    </Dialog>
+  );
+}
+
+// Bank BG commission slabs (EduSoft "Bank BG Charges").
+export function BgSlabs() {
+  const { can } = useSession();
+  const list = useApi(() => api.get('/api/finance/bg-slabs'), []);
+  const [edit, setEdit] = useState<any>(null);
+  return (
+    <>
+      <PageHead kicker="Finance" title="BG commission slabs" sub="The bank's commission on a guarantee by its amount: a rate for the first quarter and one for each later quarter. A slab with no bank applies to all banks.">
+        {can('finance.manage') && <button className="btn btn-primary" onClick={() => setEdit({})}>Add slab</button>}
+      </PageHead>
+      <Panel pad={false}>
+        {list.loading && !list.data ? <Loading /> : list.error ? <ErrorBox error={list.error} onRetry={list.reload} /> : !list.data.length ? <Empty>No slabs yet. Add the bank's schedule of charges.</Empty> : (
+          <table className="t">
+            <thead><tr><th>Bank</th><th className="num">BG amount from</th><th className="num">to</th><th className="num">First quarter %</th><th className="num">Later quarters %</th><th>Status</th><th></th></tr></thead>
+            <tbody>
+              {list.data.map((r: any) => (
+                <tr key={r.id} className={r.active ? '' : 'muted'}>
+                  <td>{r.bank_code ? `${r.bank_code} · ${r.bank_name}` : 'All banks'}</td>
+                  <td className="num">{rs(r.amount_from, { keepZero: true })}</td><td className="num">{r.amount_to ? rs(r.amount_to) : 'and above'}</td>
+                  <td className="num">{Number(r.first_quarter_pct)}</td><td className="num">{Number(r.next_quarter_pct)}</td>
+                  <td>{r.active ? 'Active' : 'Off'}</td>
+                  <td>{can('finance.manage') && <button className="btn btn-sm" onClick={() => setEdit(r)}>Edit</button>}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </Panel>
+      {edit && <SlabForm r={edit} onClose={() => setEdit(null)} onSaved={() => void list.reload()} />}
+    </>
+  );
+}
+
+function SlabForm({ r, onClose, onSaved }: { r: any; onClose: () => void; onSaved: () => void }) {
+  const key = useSubmitKey();
+  const banks = useApi(() => api.get('/api/finance/banks'), []);
+  const [f, setF] = useState({
+    bankId: r.bank_id ? String(r.bank_id) : '', amountFrom: r.amount_from ?? '0', amountTo: r.amount_to ?? '',
+    firstQuarterPct: r.first_quarter_pct ? String(Number(r.first_quarter_pct)) : '', nextQuarterPct: r.next_quarter_pct ? String(Number(r.next_quarter_pct)) : '', active: r.active ?? true
+  });
+  const [err, setErr] = useState<unknown>(null);
+  const pct = (v: string) => v.replace(/[^\d.]/g, '');
+  return (
+    <Dialog title={r.id ? 'Edit slab' : 'Add slab'} onClose={onClose}>
+      <div className="form-grid">
+        <Field label="Bank">
+          <select className="input" value={f.bankId} onChange={(e) => setF({ ...f, bankId: e.target.value })}>
+            <option value="">All banks</option>
+            {(banks.data ?? []).map((b: any) => <option key={b.id} value={b.id}>{b.code} · {b.name}</option>)}
+          </select>
+        </Field>
+        <Field label="BG amount from (Rs)"><input className="input num" value={f.amountFrom} onChange={(e) => setF({ ...f, amountFrom: amountInput(e.target.value) })} /></Field>
+        <Field label="BG amount to (Rs)" hint="Empty: no upper limit"><input className="input num" value={f.amountTo} onChange={(e) => setF({ ...f, amountTo: amountInput(e.target.value) })} /></Field>
+        <Field label="First quarter %"><input className="input num" value={f.firstQuarterPct} onChange={(e) => setF({ ...f, firstQuarterPct: pct(e.target.value) })} /></Field>
+        <Field label="Each later quarter %"><input className="input num" value={f.nextQuarterPct} onChange={(e) => setF({ ...f, nextQuarterPct: pct(e.target.value) })} /></Field>
+        <label className="row small"><input type="checkbox" checked={f.active} onChange={(e) => setF({ ...f, active: e.target.checked })} /> Active</label>
+      </div>
+      <FormError error={err} />
+      <div className="dialog-actions">
+        <button className="btn" onClick={onClose}>Cancel</button>
+        <button className="btn btn-primary" disabled={!f.firstQuarterPct || !f.nextQuarterPct} onClick={async () => {
+          try {
+            const body = { bankId: f.bankId ? Number(f.bankId) : null, amountFrom: f.amountFrom || '0', amountTo: f.amountTo || null, firstQuarterPct: f.firstQuarterPct, nextQuarterPct: f.nextQuarterPct, active: f.active };
+            if (r.id) await api.put(`/api/finance/bg-slabs/${r.id}`, body, key.key());
+            else await api.post('/api/finance/bg-slabs', body, key.key());
+            key.renew();
+            onSaved();
+            onClose();
+          } catch (e) { setErr(e); }
+        }}>Save</button>
+      </div>
+    </Dialog>
   );
 }

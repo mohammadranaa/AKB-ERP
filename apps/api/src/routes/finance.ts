@@ -275,6 +275,80 @@ const ChargeInput = z.object({
   fedPct: Pct.nullish()
 });
 
+/** The bank's BG commission for a guarantee, from the slab its amount falls in, per quarter until expiry. */
+async function commissionEstimate(c: Db, s: { amount: string; bank_id: number | null; issue_date: string; expiry_date: string | null }) {
+  const slab = await maybeOne<{ id: number; first_quarter_pct: string; next_quarter_pct: string }>(
+    c,
+    `select id, first_quarter_pct::text, next_quarter_pct::text from bg_charge_slabs
+      where active and (bank_id = $1 or bank_id is null) and amount_from <= $2 and (amount_to is null or $2 <= amount_to)
+      order by bank_id nulls last, amount_from desc limit 1`,
+    [s.bank_id, s.amount]
+  );
+  if (!slab) return null;
+  const issue = String(s.issue_date).slice(0, 10);
+  const quarters = s.expiry_date ? Math.max(1, Math.ceil((daysBetween(issue, String(s.expiry_date).slice(0, 10)) + 1) / 91)) : 1;
+  const amt = toPaisa(s.amount);
+  const pct = (rate: string) => (amt * pctMicro(rate) + 500_000n) / 1_000_000n;
+  const first = pct(slab.first_quarter_pct);
+  const next = pct(slab.next_quarter_pct);
+  return {
+    slabId: slab.id,
+    firstQuarterPct: slab.first_quarter_pct,
+    nextQuarterPct: slab.next_quarter_pct,
+    quarters,
+    firstQuarter: fromPaisa(first),
+    nextQuarter: fromPaisa(next),
+    total: fromPaisa(first + next * BigInt(quarters - 1))
+  };
+}
+
+/** Rs per bag per day with up to 4 decimals → ten-thousandths of a rupee. */
+function rateTenThousandths(v: string): bigint {
+  const [i, f = ''] = v.split('.');
+  return BigInt(i || '0') * 10_000n + BigInt((f + '0000').slice(0, 4));
+}
+
+/**
+ * What clearing a BG would cost now: for each invoice on orders it backs (since its last clearance), the days from the
+ * invoice to the clearance, the days over the company's limit, and bags x over-rate x those days; plus the bank's
+ * charges and FED booked against the BG since its last clearance.
+ */
+export async function clearancePreview(c: Db, securityId: number, date: string, daysLimit: number, overRate: string) {
+  const last = await maybeOne<{ d: string }>(
+    c, "select to_char(max(clearance_date), 'YYYY-MM-DD') as d from bg_clearances where security_id = $1", [securityId]);
+  const invoices = await many<{ invoice_id: string; invoice_no: string; invoice_date: string; bags: number; amount: string; order_no: string; company_order_no: string | null }>(
+    c,
+    `select i.id as invoice_id, i.invoice_no, to_char(i.invoice_date, 'YYYY-MM-DD') as invoice_date, i.bags, i.amount, o.order_no, o.company_order_no
+       from live_company_invoices i join company_orders o on o.id = i.company_order_id
+      where o.security_id = $1 and i.invoice_date <= $2
+        and not exists (select 1 from bg_clearance_lines l where l.company_invoice_id = i.id)
+      order by i.invoice_date, i.id`,
+    [securityId, date]
+  );
+  const rate = rateTenThousandths(overRate);
+  let supplier = 0n;
+  const lines = invoices.map((i) => {
+    const days = Math.max(0, daysBetween(i.invoice_date, date));
+    const chargeable = Math.max(0, days - daysLimit);
+    // bags x (Rs/10^4) x days → paisa: divide by 100, rounding half up.
+    const paisa = (BigInt(i.bags) * rate * BigInt(chargeable) + 50n) / 100n;
+    supplier += paisa;
+    return { ...i, days, chargeable_days: chargeable, amount: fromPaisa(paisa) };
+  });
+  const ch = await one<{ bank: string; fed: string }>(
+    c,
+    `select coalesce(sum(ch.amount) filter (where ch.kind <> 'fed'), 0) as bank, coalesce(sum(ch.amount) filter (where ch.kind = 'fed'), 0) as fed
+       from bank_charges ch join journal_entries e on e.id = ch.journal_entry_id
+      where ch.security_id = $1 and e.reversed_by is null and ch.charge_date <= $2 and ($3::date is null or ch.charge_date > $3)`,
+    [securityId, date, last?.d ?? null]
+  );
+  const total = supplier + toPaisa(ch.bank) + toPaisa(ch.fed);
+  return {
+    clearanceDate: date, daysLimit, overRate, since: last?.d ?? null, lines,
+    supplierCharges: fromPaisa(supplier), bankCharges: ch.bank, fedCharges: ch.fed, total: fromPaisa(total)
+  };
+}
+
 export async function financeRoutes(app: FastifyInstance) {
   app.get('/banks', { preHandler: requirePerm('finance.read', 'masters.read') }, async (req) =>
     app.read(req, (c) => many(c, 'select id, code, name from banks where active order by name'))
@@ -471,7 +545,130 @@ export async function financeRoutes(app: FastifyInstance) {
            from bank_charges ch join journal_entries e on e.id = ch.journal_entry_id where ch.security_id = $1 order by ch.charge_date desc`,
         [id]
       );
-      return { ...s, events, orders, charges };
+      const clearances = await many(
+        c,
+        `select k.id, k.clearance_no, k.clearance_date, k.days_limit, k.over_rate, k.supplier_charges, k.bank_charges, k.fed_charges,
+                k.supplier_charges + k.bank_charges + k.fed_charges as total, k.note, e.entry_no, u.full_name as created_by_name
+           from bg_clearances k left join journal_entries e on e.id = k.journal_entry_id join users u on u.id = k.created_by
+          where k.security_id = $1 order by k.clearance_date desc, k.id desc`,
+        [id]
+      );
+      const sec = s as { kind: string; amount: string; bank_id: number | null; issue_date: string; expiry_date: string | null };
+      const commission = sec.kind === 'bg' ? await commissionEstimate(c, sec) : null;
+      return { ...s, events, orders, charges, clearances, commission };
+    });
+  });
+
+  // ---------------- BG commission slabs (EduSoft "Bank BG Charges") ----------------
+  const SlabInput = z.object({
+    bankId: z.number().int().nullish(),
+    amountFrom: AmountOrZero,
+    amountTo: Amount.nullish(),
+    firstQuarterPct: Pct,
+    nextQuarterPct: Pct,
+    active: z.boolean().default(true)
+  });
+
+  app.get('/bg-slabs', { preHandler: requirePerm('finance.read') }, async (req) =>
+    app.read(req, (c) =>
+      many(
+        c,
+        `select s.*, b.code as bank_code, b.name as bank_name from bg_charge_slabs s left join banks b on b.id = s.bank_id
+          order by b.code nulls first, s.amount_from`
+      )
+    )
+  );
+
+  app.post('/bg-slabs', { preHandler: requirePerm('finance.manage') }, async (req) => {
+    const b = SlabInput.parse(req.body);
+    if (b.amountTo && toPaisa(b.amountTo) <= toPaisa(b.amountFrom)) throw rule('"Amount to" must be more than "amount from"');
+    return app.mutate(req, 'bg-slabs.create', async (c) => {
+      const r = await one<{ id: number }>(
+        c,
+        `insert into bg_charge_slabs(bank_id, amount_from, amount_to, first_quarter_pct, next_quarter_pct, active, created_by)
+         values ($1,$2,$3,$4,$5,$6,$7) returning id`,
+        [b.bankId ?? null, b.amountFrom, b.amountTo ?? null, b.firstQuarterPct, b.nextQuarterPct, b.active, req.user!.id]
+      );
+      await audit(c, req.user!.id, 'create', 'bg_slab', r.id, b);
+      return { id: r.id };
+    });
+  });
+
+  app.put('/bg-slabs/:id', { preHandler: requirePerm('finance.manage') }, async (req) => {
+    const { id } = z.object({ id: z.coerce.number().int() }).parse(req.params);
+    const b = SlabInput.parse(req.body);
+    if (b.amountTo && toPaisa(b.amountTo) <= toPaisa(b.amountFrom)) throw rule('"Amount to" must be more than "amount from"');
+    return app.mutate(req, 'bg-slabs.update', async (c) => {
+      const before = await maybeOne(c, 'select * from bg_charge_slabs where id = $1', [id]);
+      if (!before) throw notFound('Slab');
+      await c.query(
+        'update bg_charge_slabs set bank_id=$2, amount_from=$3, amount_to=$4, first_quarter_pct=$5, next_quarter_pct=$6, active=$7 where id=$1',
+        [id, b.bankId ?? null, b.amountFrom, b.amountTo ?? null, b.firstQuarterPct, b.nextQuarterPct, b.active]
+      );
+      await audit(c, req.user!.id, 'update', 'bg_slab', id, { before, after: b });
+      return { id };
+    });
+  });
+
+  // ---------------- BG clearance (EduSoft "BG Clearance") ----------------
+  const ClearanceQuery = z.object({
+    clearanceDate: DateStr.optional(),
+    daysLimit: z.coerce.number().int().min(0).max(365),
+    overRate: z
+      .union([z.string(), z.number()])
+      .transform((v) => String(v).trim())
+      .refine((v) => /^\d{1,6}(\.\d{1,4})?$/.test(v), 'The over-rate is rupees per bag per day, with at most four decimals')
+  });
+
+  app.get('/securities/:id/clearance-preview', { preHandler: requirePerm('finance.read') }, async (req) => {
+    const { id } = z.object({ id: z.coerce.number().int() }).parse(req.params);
+    const q = ClearanceQuery.parse(req.query);
+    return app.read(req, (c) => clearancePreview(c, id, q.clearanceDate ?? app.today(), q.daysLimit, q.overRate));
+  });
+
+  app.post('/securities/:id/clearances', { preHandler: requirePerm('finance.manage') }, async (req) => {
+    const { id } = z.object({ id: z.coerce.number().int() }).parse(req.params);
+    const b = ClearanceQuery.extend({ note: z.string().trim().max(500).nullish() }).parse(req.body);
+    const date = b.clearanceDate ?? app.today();
+    return app.mutate(req, 'bg-clearances.create', async (c) => {
+      const sec = await maybeOne<{ firm_id: number; supplier_id: number; kind: string; bank_ref_no: string | null; supplier_name: string }>(
+        c, 'select s.firm_id, s.supplier_id, s.kind, s.bank_ref_no, p.name_en as supplier_name from securities s join parties p on p.id = s.supplier_id where s.id = $1 for update of s', [id]);
+      if (!sec) throw notFound('Security');
+      const pv = await clearancePreview(c, id, date, b.daysLimit, b.overRate);
+      if (pv.lines.length === 0) throw rule('There are no invoices on this security since its last clearance');
+      const no = (await one<{ n: string }>(c, "select next_doc_no('BGC', $1) as n", [date])).n;
+      let entryId: string | null = null;
+      if (toPaisa(pv.supplierCharges) > 0n) {
+        const e = await postEntry(c, {
+          firmId: sec.firm_id,
+          businessDate: date,
+          narration: `BG clearance ${no}: late-payment charges from ${sec.supplier_name}${sec.bank_ref_no ? ` on BG ${sec.bank_ref_no}` : ''}`,
+          sourceType: 'bg_clearance',
+          sourceId: no,
+          createdBy: req.user!.id,
+          lines: [
+            { accountId: await accountId(c, ACC.lateCharges), debit: pv.supplierCharges, memo: no },
+            { accountId: await accountId(c, ACC.payables), credit: pv.supplierCharges, partyId: sec.supplier_id, memo: `Late-payment charges ${no}` }
+          ]
+        });
+        entryId = e.id;
+      }
+      const k = await one<{ id: string }>(
+        c,
+        `insert into bg_clearances(clearance_no, security_id, clearance_date, days_limit, over_rate, supplier_charges, bank_charges, fed_charges,
+                                   journal_entry_id, note, created_by)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) returning id`,
+        [no, id, date, b.daysLimit, b.overRate, pv.supplierCharges, pv.bankCharges, pv.fedCharges, entryId, b.note ?? null, req.user!.id]
+      );
+      for (const l of pv.lines) {
+        await c.query(
+          `insert into bg_clearance_lines(clearance_id, company_invoice_id, invoice_date, bags, days, chargeable_days, amount)
+           values ($1,$2,$3,$4,$5,$6,$7)`,
+          [k.id, l.invoice_id, l.invoice_date, l.bags, l.days, l.chargeable_days, l.amount]
+        );
+      }
+      await audit(c, req.user!.id, 'clear', 'security', id, { clearanceNo: no, ...b, total: pv.total });
+      return { id: k.id, clearanceNo: no, total: pv.total, supplierCharges: pv.supplierCharges };
     });
   });
 

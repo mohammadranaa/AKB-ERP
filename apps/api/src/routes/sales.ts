@@ -5,7 +5,7 @@ import type { Db } from '../db.js';
 import { many, maybeOne, one } from '../db.js';
 import { audit } from '../lib/audit.js';
 import { forbidden, notFound, rule } from '../lib/errors.js';
-import { AmountOrZero, Amount, fromPaisa, toPaisa, formatPkr } from '../lib/money.js';
+import { AmountOrZero, Amount, fromPaisa, toPaisa, formatPkr, percentOf } from '../lib/money.js';
 import { ACC, accountId, firmId, postEntry, type PostingLine } from '../services/posting.js';
 import { createHash } from 'node:crypto';
 import { customerExposure } from './masters.js';
@@ -24,6 +24,8 @@ const OgInput = z.object({
   /** Pohnch: AKB delivers. X: the customer collects. */
   delivery: z.enum(['pohnch', 'x']).default('x'),
   note: z.string().max(500).nullish(),
+  /** The customer's own invoice number (EduSoft "manual invoice no"). */
+  manualInvoiceNo: z.string().trim().max(40).nullish(),
   lines: z
     .array(z.object({ productId: z.number().int(), bags: z.number().int().positive(), rate: Amount }))
     .min(1)
@@ -31,8 +33,28 @@ const OgInput = z.object({
 });
 type OgInput = z.infer<typeof OgInput>;
 
+export interface SaleTax { code: string; name: string; rate: string; account_code: string }
+
+/** The sales taxes this customer is charged, from the rates table and their filer status. Rates of 0 are left out. */
+export async function saleTaxes(c: Db, customerId: number): Promise<SaleTax[]> {
+  return many<SaleTax>(
+    c,
+    `select t.code, t.name, t.account_code,
+            (case when p.filer is true then t.rate_filer else t.rate_non_filer end)::text as rate
+       from tax_rates t cross join parties p
+      where p.id = $1 and t.applies_to = 'sale' and t.active
+        and (case when p.filer is true then t.rate_filer else t.rate_non_filer end) > 0
+      order by t.code`,
+    [customerId]
+  );
+}
+
 interface Checks {
   totalValue: string;
+  /** Goods value before tax. */
+  goodsValue: string;
+  taxValue: string;
+  taxes: { code: string; name: string; rate: string; amount: string }[];
   bags: number;
   reasons: string[];
   /** Shown to the user but not sent for approval (credit limit: answer 35, the sales team manages limits). */
@@ -96,8 +118,10 @@ async function computeChecks(c: Db, o: OgInput, excludeOgId: string | null): Pro
     left.set(l.productId, (left.get(l.productId) ?? 0) - l.bags);
     lines.push({ productId: l.productId, bags: l.bags, rate: l.rate, floorPrice: p.floor_price, belowFloor: below, available: avail.get(l.productId) ?? 0, unpurchased: unp });
   }
-  const total = goods;
-  if (total <= 0n) throw rule('The OG total must be greater than zero');
+  if (goods <= 0n) throw rule('The OG total must be greater than zero');
+  const taxes = (await saleTaxes(c, o.customerId)).map((t) => ({ code: t.code, name: t.name, rate: t.rate, amount: fromPaisa(percentOf(goods, t.rate)) }));
+  const tax = taxes.reduce((s, t) => s + toPaisa(t.amount), 0n);
+  const total = goods + tax;
 
   let credit: Checks['credit'] = null;
   if (o.terms !== 'cbd') {
@@ -116,7 +140,7 @@ async function computeChecks(c: Db, o: OgInput, excludeOgId: string | null): Pro
     if (over > 0n) warnings.push(`Credit limit exceeded by Rs ${formatPkr(over)}`);
   }
   const unpurchasedBags = lines.reduce((s, l) => s + l.unpurchased, 0);
-  return { totalValue: fromPaisa(total), bags, reasons, warnings, needsApproval: reasons.length > 0, unpurchasedBags, lines, credit };
+  return { totalValue: fromPaisa(total), goodsValue: fromPaisa(goods), taxValue: fromPaisa(tax), taxes, bags, reasons, warnings, needsApproval: reasons.length > 0, unpurchasedBags, lines, credit };
 }
 
 function addDays(date: string, days: number): string {
@@ -127,7 +151,7 @@ function addDays(date: string, days: number): string {
 
 const OG_LIST_SQL = `
   select o.id, o.og_no, o.business_date, o.status, o.terms, o.advance_pct, o.credit_days, o.due_date, o.unpurchased_bags,
-         o.approval_reasons, o.branch_id, b.code as branch_code, b.name_en as location_name, b.kind as source_kind,
+         o.approval_reasons, o.manual_invoice_no, o.branch_id, b.code as branch_code, b.name_en as location_name, b.kind as source_kind,
          lp.name_en as location_party_name, case when o.freight_by = 'akb' then 'pohnch' else 'x' end as delivery, o.customer_id, p.name_en as customer_name, p.name_ur as customer_name_ur,
          p.city as customer_city, s.bags, s.dispatched_bags, s.total_value, s.paid, s.outstanding, s.fulfilment, s.payment,
          (select string_agg(distinct pr.name_en, ', ') from og_lines l join products pr on pr.id = l.product_id where l.og_id = o.id) as products,
@@ -143,7 +167,7 @@ const OG_LIST_SQL = `
 function maskOg<T extends Record<string, unknown>>(row: T, showMoney: boolean): T {
   if (showMoney) return row;
   const r: Record<string, unknown> = { ...row };
-  for (const k of ['total_value', 'paid', 'outstanding', 'rate', 'amount', 'credit', 'goods_value', 'freight_value', 'discount_value', 'discount', 'freight_per_bag']) delete r[k];
+  for (const k of ['total_value', 'paid', 'outstanding', 'rate', 'amount', 'credit', 'goods_value', 'freight_value', 'discount_value', 'discount', 'freight_per_bag', 'tax_value', 'base']) delete r[k];
   return r as T;
 }
 
@@ -206,7 +230,7 @@ export async function salesRoutes(app: FastifyInstance) {
         `select d.id, d.dispatch_no, d.business_date, d.truck_no, d.driver_name, d.driver_phone, d.vehicle_details, d.bilty_no,
                 d.gate_pass_no, d.freight_per_bag, d.delivery, d.freight_settlement, d.freight_value,
                 t.name_en as transporter_name, u.full_name as created_by_name, d.created_at,
-                d.goods_value + d.freight_value - d.discount_value as amount,
+                d.goods_value + d.freight_value - d.discount_value + d.tax_value as amount, d.tax_value,
                 (select count(*) from dispatch_photos ph where ph.dispatch_id = d.id)::int as photos,
                 (select sum(bags) from dispatch_lines dl where dl.dispatch_id = d.id)::bigint as bags
            from dispatches d left join parties t on t.id = d.transporter_id join users u on u.id = d.created_by
@@ -234,6 +258,18 @@ export async function salesRoutes(app: FastifyInstance) {
           where a.og_id = $1 order by a.business_date, a.id`,
         [id]
       );
+      const taxes = showMoney
+        ? await many(
+            c,
+            `select t.tax_code as code, r.name, t.rate,
+                    coalesce((select sum(dt.amount) from dispatch_taxes dt join dispatches d on d.id = dt.dispatch_id
+                               where d.og_id = t.og_id and dt.tax_code = t.tax_code), 0) as posted
+               from og_taxes t join tax_rates r on r.code = t.tax_code where t.og_id = $1 order by t.tax_code`,
+            [id]
+          )
+        : [];
+      const totals = await one<{ goods_value: string; tax_value: string; freight_value: string }>(
+        c, 'select goods_value, tax_value, freight_value from og_totals where og_id = $1', [id]);
       const activity = await many(
         c,
         `select l.at, l.action, l.detail, u.full_name as user_name from audit_log l left join users u on u.id = l.user_id
@@ -245,6 +281,8 @@ export async function salesRoutes(app: FastifyInstance) {
         lines: lines.map((l) => maskOg(l, showMoney)),
         dispatches: dispatches.map((d) => maskOg(d, showMoney)),
         allocations,
+        taxes,
+        ...(showMoney ? { goods_value: totals.goods_value, tax_value: totals.tax_value } : {}),
         adjustments: adjustments.map((a) => maskOg(a, showMoney)),
         activity: showMoney ? activity : activity.map((a) => ({ ...a, detail: null }))
       };
@@ -270,16 +308,16 @@ export async function salesRoutes(app: FastifyInstance) {
     if (!id) {
       const r = await one<{ id: string }>(
         c,
-        `insert into ogs(business_date, customer_id, branch_id, terms, advance_pct, credit_days, freight_by, freight_per_bag, discount, note, created_by, rep_user_id)
-         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) returning id`,
-        [date, b.customerId, b.branchId, b.terms, 0, creditDays, freightBy, '0', '0', b.note ?? null, userId, cust.rep_user_id]
+        `insert into ogs(business_date, customer_id, branch_id, terms, advance_pct, credit_days, freight_by, freight_per_bag, discount, note, created_by, rep_user_id, manual_invoice_no)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) returning id`,
+        [date, b.customerId, b.branchId, b.terms, 0, creditDays, freightBy, '0', '0', b.note ?? null, userId, cust.rep_user_id, b.manualInvoiceNo || null]
       );
       id = r.id;
     } else {
       await c.query(
         `update ogs set business_date=$2, customer_id=$3, branch_id=$4, terms=$5, advance_pct=$6, credit_days=$7, freight_by=$8,
-                freight_per_bag=$9, discount=$10, note=$11, rep_user_id=$12 where id=$1`,
-        [id, date, b.customerId, b.branchId, b.terms, 0, creditDays, freightBy, '0', '0', b.note ?? null, cust.rep_user_id]
+                freight_per_bag=$9, discount=$10, note=$11, rep_user_id=$12, manual_invoice_no=$13 where id=$1`,
+        [id, date, b.customerId, b.branchId, b.terms, 0, creditDays, freightBy, '0', '0', b.note ?? null, cust.rep_user_id, b.manualInvoiceNo || null]
       );
       await c.query('delete from og_lines where og_id = $1', [id]);
     }
@@ -306,7 +344,10 @@ export async function salesRoutes(app: FastifyInstance) {
       [id, ogNo, autoApprove ? 'approved' : 'submitted', checks.reasons, checks.unpurchasedBags,
         b.terms === 'cbd' ? null : addDays(date, creditDays)]
     );
-    await audit(c, userId, 'submit', 'og', id, { ogNo, total: checks.totalValue, reasons: checks.reasons, unpurchased: checks.unpurchasedBags });
+    for (const t of checks.taxes) {
+      await c.query('insert into og_taxes(og_id, tax_code, rate) values ($1,$2,$3)', [id, t.code, t.rate]);
+    }
+    await audit(c, userId, 'submit', 'og', id, { ogNo, total: checks.totalValue, tax: checks.taxValue, reasons: checks.reasons, unpurchased: checks.unpurchasedBags });
     if (autoApprove) await audit(c, null, 'auto_approve', 'og', id, { ogNo });
     return { id, ogNo, status: autoApprove ? 'approved' : 'submitted', checks };
   }
@@ -374,6 +415,20 @@ export async function salesRoutes(app: FastifyInstance) {
       await c.query("update ogs set status='cancelled', decided_by=$2, decided_at=now(), decision_comment=$3 where id=$1", [id, req.user!.id, reason]);
       await audit(c, req.user!.id, 'cancel', 'og', id, { ogNo: og.og_no, reason });
       return { id, status: 'cancelled' };
+    });
+  });
+
+  // The customer's manual invoice number, often written after approval.
+  app.put('/ogs/:id/manual-invoice-no', { preHandler: requirePerm('og.create', 'dispatch.create') }, async (req) => {
+    const { id } = z.object({ id: z.string().regex(/^\d+$/) }).parse(req.params);
+    const b = z.object({ manualInvoiceNo: z.string().trim().max(40).nullable() }).parse(req.body);
+    return app.mutate(req, 'ogs.manual-invoice-no', async (c) => {
+      const og = await maybeOne<{ og_no: string; manual_invoice_no: string | null }>(
+        c, 'select og_no, manual_invoice_no from ogs where id = $1 for update', [id]);
+      if (!og) throw notFound('OG');
+      await c.query('update ogs set manual_invoice_no = $2 where id = $1', [id, b.manualInvoiceNo || null]);
+      await audit(c, req.user!.id, 'manual_invoice_no', 'og', id, { before: og.manual_invoice_no, after: b.manualInvoiceNo });
+      return { id, manualInvoiceNo: b.manualInvoiceNo || null };
     });
   });
 
@@ -527,6 +582,20 @@ export async function salesRoutes(app: FastifyInstance) {
           { accountId: await accountId(c, ACC.payables), credit: fromPaisa(loading), partyId: b.transporterId, branchId: og.branch_id, memo: `Loading ${dispatchNo}` }
         );
       }
+      // Sales taxes fixed on the OG, on the goods value of this truck.
+      const ogTaxes = await many<{ tax_code: string; rate: string; account_code: string }>(
+        c, 'select t.tax_code, t.rate::text as rate, r.account_code from og_taxes t join tax_rates r on r.code = t.tax_code where t.og_id = $1 order by t.tax_code', [id]);
+      const taxRows: { code: string; rate: string; amount: bigint }[] = [];
+      for (const t of ogTaxes) {
+        const amt = percentOf(goods, t.rate);
+        if (amt <= 0n) continue;
+        taxRows.push({ code: t.tax_code, rate: t.rate, amount: amt });
+        entryLines.push(
+          { accountId: recv, debit: fromPaisa(amt), partyId: og.customer_id, branchId: og.branch_id, memo: `${t.tax_code} ${t.rate}% ${dispatchNo}` },
+          { accountId: await accountId(c, t.account_code), credit: fromPaisa(amt), branchId: og.branch_id, memo: `${og.og_no} ${dispatchNo}` }
+        );
+      }
+      const taxTotal = taxRows.reduce((s, t) => s + t.amount, 0n);
       const entry = await postEntry(c, {
         firmId: fid,
         businessDate: date,
@@ -540,12 +609,16 @@ export async function salesRoutes(app: FastifyInstance) {
         c,
         `insert into dispatches(dispatch_no, og_id, business_date, branch_id, truck_no, vehicle_details, driver_name, driver_phone, driver_cnic,
                                 bilty_no, gate_pass_no, transporter_id, delivery, freight_settlement, freight_per_bag, loading_charges,
-                                goods_value, freight_value, discount_value, journal_entry_id, created_by)
-         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,0,$19,$20) returning id`,
+                                goods_value, freight_value, discount_value, journal_entry_id, created_by, tax_value)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,0,$19,$20,$21) returning id`,
         [dispatchNo, id, date, og.branch_id, b.truckNo, b.vehicleDetails, b.driverName, b.driverPhone, b.driverCnic ?? null,
           b.biltyNo ?? null, gatePass, b.transporterId ?? null, delivery, b.freightSettlement, b.freightPerBag, b.loadingCharges,
-          fromPaisa(goods), fromPaisa(customerFreight), entry.id, req.user!.id]
+          fromPaisa(goods), fromPaisa(customerFreight), entry.id, req.user!.id, fromPaisa(taxTotal)]
       );
+      for (const t of taxRows) {
+        await c.query('insert into dispatch_taxes(dispatch_id, tax_code, rate, base, amount) values ($1,$2,$3,$4,$5)', [
+          d.id, t.code, t.rate, fromPaisa(goods), fromPaisa(t.amount)]);
+      }
       for (const ph of photos) {
         await c.query(
           'insert into dispatch_photos(dispatch_id, mime, bytes, size, sha256, created_by) values ($1,$2,$3,$4,$5,$6)',
@@ -564,7 +637,7 @@ export async function salesRoutes(app: FastifyInstance) {
         dispatchNo, bags: bagsNow, truck: b.truckNo, driver: b.driverName, gatePass, entryNo: entry.entryNo,
         delivery, freightSettlement: b.freightSettlement, photos: photos.length
       });
-      return { id: d.id, dispatchNo, gatePassNo: gatePass, entryNo: entry.entryNo, amount: fromPaisa(goods + customerFreight) };
+      return { id: d.id, dispatchNo, gatePassNo: gatePass, entryNo: entry.entryNo, amount: fromPaisa(goods + customerFreight + taxTotal), tax: fromPaisa(taxTotal) };
     });
   });
 
@@ -601,6 +674,19 @@ export async function salesRoutes(app: FastifyInstance) {
       const adjNo = (await one<{ n: string }>(c, "select next_doc_no('SR', $1) as n", [date])).n;
       const fid = await firmId(c, config.FIRM_CODE);
       const bags = rows.reduce((t, r) => t + r.bags, 0);
+      // Tax charged on the returned goods comes back off the customer's account.
+      const ogTaxes = await many<{ tax_code: string; rate: string; account_code: string }>(
+        c, 'select t.tax_code, t.rate::text as rate, r.account_code from og_taxes t join tax_rates r on r.code = t.tax_code where t.og_id = $1 order by t.tax_code', [id]);
+      const taxBack: { code: string; account: string; amount: bigint }[] = [];
+      for (const t of ogTaxes) {
+        const amt = percentOf(total, t.rate);
+        if (amt > 0n) taxBack.push({ code: t.tax_code, account: t.account_code, amount: amt });
+      }
+      const taxTotal = taxBack.reduce((s, t) => s + t.amount, 0n);
+      const taxLines: PostingLine[] = [];
+      for (const t of taxBack) {
+        taxLines.push({ accountId: await accountId(c, t.account), debit: fromPaisa(t.amount), branchId: b.branchId, memo: `${t.code} on return ${adjNo}` });
+      }
       const entry = await postEntry(c, {
         firmId: fid,
         businessDate: date,
@@ -610,7 +696,8 @@ export async function salesRoutes(app: FastifyInstance) {
         createdBy: req.user!.id,
         lines: [
           { accountId: await accountId(c, ACC.salesReturns), debit: fromPaisa(total), branchId: b.branchId, memo: `${og.og_no} · ${bags} bags` },
-          { accountId: await accountId(c, ACC.receivables), credit: fromPaisa(total), partyId: og.customer_id, branchId: b.branchId, memo: `Return ${adjNo}` }
+          ...taxLines,
+          { accountId: await accountId(c, ACC.receivables), credit: fromPaisa(total + taxTotal), partyId: og.customer_id, branchId: b.branchId, memo: `Return ${adjNo}` }
         ]
       });
       const adj = await one<{ id: string }>(
@@ -619,6 +706,9 @@ export async function salesRoutes(app: FastifyInstance) {
          values ($1,$2,'return',$3,$4,$5,$6,$7,$8) returning id`,
         [adjNo, id, date, b.branchId, fromPaisa(total), b.reason, entry.id, req.user!.id]
       );
+      for (const t of taxBack) {
+        await c.query('insert into og_adjustment_taxes(adjustment_id, tax_code, amount) values ($1,$2,$3)', [adj.id, t.code, fromPaisa(t.amount)]);
+      }
       for (const r of rows) {
         await c.query('insert into og_adjustment_lines(adjustment_id, og_line_id, product_id, bags, rate) values ($1,$2,$3,$4,$5)', [
           adj.id, r.line.id, r.line.product_id, r.bags, r.line.rate
@@ -626,7 +716,7 @@ export async function salesRoutes(app: FastifyInstance) {
         await recordMovement(c, { date, kind: 'sales_return', productId: r.line.product_id, branchId: b.branchId, bags: r.bags, refType: 'sales_return', refId: adjNo, note: og.og_no, userId: req.user!.id });
       }
       await audit(c, req.user!.id, 'return', 'og', id, { adjNo, bags, amount: fromPaisa(total), to: loc.code, reason: b.reason, entryNo: entry.entryNo });
-      return { id: adj.id, adjNo, amount: fromPaisa(total), entryNo: entry.entryNo };
+      return { id: adj.id, adjNo, amount: fromPaisa(total + taxTotal), tax: fromPaisa(taxTotal), entryNo: entry.entryNo };
     });
   });
 

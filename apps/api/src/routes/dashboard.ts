@@ -91,8 +91,59 @@ export async function dashboardRoutes(app: FastifyInstance) {
           order by e.business_date limit 10`,
         [today]
       );
+      // Tonnage, as on EduSoft's dashboard: what was booked with customers and with companies, today and this month,
+      // how much was sold before AKB bought it, and company orders still to be lifted.
+      const booked = await one<{ today_tons: string; today_value: string; mtd_tons: string; mtd_value: string;
+        unp_today_tons: string; unp_mtd_tons: string }>(
+        c,
+        `with og as (
+           select o.business_date, o.unpurchased_bags, sum(l.bags * p.bag_kg) / 1000 as tons, sum(l.bags * l.rate) as value,
+                  sum(l.bags * p.bag_kg) / nullif(sum(l.bags), 0) / 1000 as tons_per_bag
+             from ogs o join og_lines l on l.og_id = o.id join products p on p.id = l.product_id
+            where o.status = 'approved' and date_trunc('month', o.business_date) = date_trunc('month', $1::date)
+            group by o.id)
+         select coalesce(round(sum(tons) filter (where business_date = $1), 2), 0) as today_tons,
+                coalesce(sum(value) filter (where business_date = $1), 0) as today_value,
+                coalesce(round(sum(tons), 2), 0) as mtd_tons, coalesce(sum(value), 0) as mtd_value,
+                coalesce(round(sum(unpurchased_bags * tons_per_bag) filter (where business_date = $1), 2), 0) as unp_today_tons,
+                coalesce(round(sum(unpurchased_bags * tons_per_bag), 2), 0) as unp_mtd_tons
+           from og`,
+        [today]
+      );
+      const companyOrders = await many(
+        c,
+        `select p.id as product_id, p.name_en as product_name,
+                round(sum(o.bags * p.bag_kg) filter (where o.order_date = $1) / 1000, 2) as today_tons,
+                round(sum(o.bags * p.bag_kg) filter (where o.order_date > $1::date - 30) / 1000, 2) as d30_tons,
+                round(sum((o.bags - st.received_bags) * p.bag_kg) filter (where o.order_date > $1::date - 30 and o.status = 'open') / 1000, 2) as d30_remaining_tons,
+                round(sum(o.bags * p.bag_kg) filter (where o.order_date > $1::date - 365) / 1000, 2) as y1_tons
+           from company_orders o join company_order_status st on st.company_order_id = o.id join products p on p.id = o.product_id
+          where o.status <> 'cancelled' and o.order_date > $1::date - 365
+          group by p.id, p.name_en order by p.name_en`,
+        [today]
+      );
+      const oldOrders = await one<{ tons: string; orders: string }>(
+        c,
+        `select coalesce(round(sum((o.bags - st.received_bags) * p.bag_kg) / 1000, 2), 0) as tons, count(*) as orders
+           from company_orders o join company_order_status st on st.company_order_id = o.id join products p on p.id = o.product_id
+          where o.status = 'open' and o.order_date <= $1::date - 30 and st.received_bags < o.bags`,
+        [today]
+      );
+      const bgWeek = await one<{ amount: string; count: string }>(
+        c,
+        `select coalesce(sum(amount), 0) as amount, count(*) as count from securities
+          where status = 'active' and kind = 'bg' and expiry_date between $1 and $1::date + 7`,
+        [today]
+      );
       return {
         asOf: today,
+        tonnage: {
+          booked: { todayTons: booked.today_tons, todayValue: booked.today_value, mtdTons: booked.mtd_tons, mtdValue: booked.mtd_value },
+          unpurchased: { todayTons: booked.unp_today_tons, mtdTons: booked.unp_mtd_tons },
+          oldOrders: { tons: oldOrders.tons, orders: Number(oldOrders.orders) },
+          bgDueWeek: { amount: bgWeek.amount, count: Number(bgWeek.count) },
+          companyOrders
+        },
         cash: money.cash,
         bank: money.bank,
         receivable: recv.receivable,

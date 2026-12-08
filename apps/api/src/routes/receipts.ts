@@ -137,6 +137,8 @@ export async function receiptRoutes(app: FastifyInstance) {
         narration: `Receipt ${receiptNo} from ${party.name_en}${b.instrumentNo ? ` · ${b.mode.replace('_', ' ')} ${b.instrumentNo}` : ' · cash'}`,
         sourceType: 'receipt',
         sourceId: receiptNo,
+        // Money into a bank is a bank receipt voucher (BRV); into cash, a cash receipt voucher (CRV).
+        docPrefix: acct.control === 'bank' ? 'BRV' : null,
         createdBy: req.user!.id,
         lines: [
           { accountId: b.accountId, debit: b.amount, memo: receiptNo },

@@ -529,7 +529,7 @@ export async function customerExposure(c: import('../db.js').Db, partyId: number
        select coalesce(sum(t.total_value - coalesce(dv.dispatched_value,0)),0) as undispatched
          from ogs o
          join og_totals t on t.og_id = o.id
-         left join (select og_id, sum(goods_value + freight_value - discount_value) as dispatched_value
+         left join (select og_id, sum(goods_value + freight_value - discount_value + tax_value) as dispatched_value
                       from dispatches group by og_id) dv on dv.og_id = o.id
         where o.customer_id = $1 and o.status = 'approved'
      )

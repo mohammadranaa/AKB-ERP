@@ -5,6 +5,9 @@ import { toP } from '../lib/money';
 import { useSession } from '../lib/session';
 import { ErrorBox, Kpi, Loading, PageHead, Panel, useApi } from '../components/ui';
 
+const num = (v: string | null) => (v === null || v === undefined || Number(v) === 0 ? '—' : Number(v).toLocaleString('en-IN', { maximumFractionDigits: 1 }));
+const t = (v: string | null) => `${num(v) === '—' ? '0' : num(v)} t`;
+
 export function Dashboard() {
   const { me, can } = useSession();
   const { data, error, loading, reload } = useApi(() => api.get('/api/dashboard'), []);
@@ -35,12 +38,31 @@ export function Dashboard() {
         <Kpi label="Unpurchased exposure" value={`${bags(x.unpurchased.bags)} bags`} sub={`sold ahead of stock · ${x.unpurchased.ogs} OGs`} warn={x.unpurchased.bags > 0} to="/ogs?view=unpurchased" />
         <Kpi label="Sales this month" value={`${bags(x.salesMtd.bags)} bags`} sub={`${rsShort(x.salesMtd.value)} dispatched`} />
         <Kpi label="Waiting for approval" value={String(pendingTotal)} sub={`${pend.ogs} OGs · ${pend.journals} journals · ${pend.reversals} reversals · ${pend.adjustments} stock`} to="/approvals" />
-        <div className="kpi" style={{ border: '1px dashed var(--divider)' }}>
-          <div className="label">Gross margin</div>
-          <div className="value" style={{ fontSize: 20, whiteSpace: 'normal' }}>Available once purchase costs are captured</div>
-          <div className="sub">No estimate is shown. Comes with the finance and procurement modules.</div>
-        </div>
+        {can('reports.read')
+          ? <Kpi label="Gross profit" value="By product" sub="sales against the average purchase cost" to="/reports/gross-profit" />
+          : <Kpi label="BGs expiring this week" value={rsShort(x.tonnage.bgDueWeek.amount)} sub={`${x.tonnage.bgDueWeek.count} guarantees`} warn={x.tonnage.bgDueWeek.count > 0} />}
       </div>
+
+      <div className="grid4" style={{ marginBottom: 20 }}>
+        <Kpi label="Booked today" value={t(x.tonnage.booked.todayTons)} sub={`${rsShort(x.tonnage.booked.todayValue)} on approved OGs`} to="/ogs" />
+        <Kpi label="Booked this month" value={t(x.tonnage.booked.mtdTons)} sub={`${rsShort(x.tonnage.booked.mtdValue)} · of which sold before purchase ${t(x.tonnage.unpurchased.mtdTons)}`} />
+        <Kpi label="Company orders over 30 days" value={t(x.tonnage.oldOrders.tons)} sub={`still to lift on ${x.tonnage.oldOrders.orders} orders`} warn={x.tonnage.oldOrders.orders > 0} to={can('reports.read') ? '/reports/pending-orders' : undefined} />
+        <Kpi label="BGs expiring this week" value={rsShort(x.tonnage.bgDueWeek.amount)} sub={`${x.tonnage.bgDueWeek.count} guarantees`} warn={x.tonnage.bgDueWeek.count > 0} to={can('finance.read') ? '/finance/securities' : undefined} />
+      </div>
+
+      {x.tonnage.companyOrders.length > 0 && (
+        <Panel title="Company orders by product (tons)" pad={false}>
+          <table className="t">
+            <thead><tr><th>Product</th><th className="num">Today</th><th className="num">Last 30 days</th><th className="num">30 days, still to lift</th><th className="num">Last 12 months</th></tr></thead>
+            <tbody>
+              {x.tonnage.companyOrders.map((p: any) => (
+                <tr key={p.product_id}><td>{p.product_name}</td><td className="num">{num(p.today_tons)}</td><td className="num">{num(p.d30_tons)}</td><td className="num">{num(p.d30_remaining_tons)}</td><td className="num">{num(p.y1_tons)}</td></tr>
+              ))}
+            </tbody>
+          </table>
+        </Panel>
+      )}
+      <div style={{ marginBottom: 20 }} />
 
       {payables.data && (
         <div className="grid4" style={{ marginBottom: 20 }}>
@@ -111,7 +133,7 @@ export function Dashboard() {
           {x.alerts.returnedCheques.length === 0 && x.alerts.unlockedDays.length === 0 && x.alerts.inactiveCustomers.length === 0 && (
             <div className="muted">No alerts.</div>
           )}
-          <div className="note">Bank guarantee, facility and company due-date alerts will appear here once the finance module is built from the team's answers.</div>
+          {can('finance.alerts', 'finance.read') && <div className="note row">Bank guarantee, facility and company due-date reminders are on the finance reminders screen.<span className="spacer" /><Link to="/finance/alerts">Open reminders</Link></div>}
         </div>
       </Panel>
     </>

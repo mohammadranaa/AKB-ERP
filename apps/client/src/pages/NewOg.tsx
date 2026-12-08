@@ -27,6 +27,7 @@ export function NewOg() {
   const [addCustomer, setAddCustomer] = useState(false);
   const [addLocation, setAddLocation] = useState(false);
   const [note, setNote] = useState('');
+  const [manualInvoiceNo, setManualInvoiceNo] = useState('');
   const [lines, setLines] = useState<Line[]>([{ productId: '', bags: '', rate: '' }]);
   const [preview, setPreview] = useState<any>(null);
   const [previewErr, setPreviewErr] = useState<unknown>(null);
@@ -50,10 +51,11 @@ export function NewOg() {
       creditDays: terms === 'cbd' || creditDays === '' ? undefined : Number(creditDays),
       delivery,
       note: note || undefined,
+      manualInvoiceNo: manualInvoiceNo || undefined,
       lines: validLines.map((l) => ({ productId: Number(l.productId), bags: Number(l.bags), rate: l.rate }))
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [customerId, branchId, terms, creditDays, delivery, note, JSON.stringify(validLines)]
+    [customerId, branchId, terms, creditDays, delivery, note, manualInvoiceNo, JSON.stringify(validLines)]
   );
 
   // Live checks: credit limit, floor price and stock, recomputed by the server as the form changes.
@@ -230,6 +232,7 @@ export function NewOg() {
                 : 'The customer arranges the vehicle. The vehicle, driver and loading photos are still recorded at dispatch; freight is not AKB\'s cost.'}
             </div>
             <Field label="Note (optional)"><input className="input" value={note} onChange={(e) => setNote(e.target.value)} /></Field>
+            <Field label="Manual invoice no. (optional)" hint="The number on the customer's paper invoice, if there is one"><input className="input" value={manualInvoiceNo} onChange={(e) => setManualInvoiceNo(e.target.value)} /></Field>
           </div>
         </Panel>
 
@@ -239,6 +242,11 @@ export function NewOg() {
               <div className="kicker">Total</div>
               <div style={{ fontFamily: 'var(--font-heading)', fontSize: 28, fontWeight: 600 }}>{preview ? rs(preview.totalValue) : '—'}</div>
               {preview && <div className="small muted">{bags(preview.bags)} bags · {tons(preview.bags)}</div>}
+              {preview?.taxes?.length > 0 && (
+                <div className="small muted">
+                  Goods {rs(preview.goodsValue)} + {preview.taxes.map((t: any) => `${t.name} ${Number(t.rate)}% ${rs(t.amount)}`).join(' + ')}
+                </div>
+              )}
             </div>
             <span className="spacer" />
             <button className="btn" disabled={!ready} onClick={() => save(false).catch((e) => setPreviewErr(e))}>Save draft</button>

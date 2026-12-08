@@ -4,6 +4,7 @@ import { api, qs } from '../lib/api';
 import { d, dt, rs } from '../lib/format';
 import { useSession } from '../lib/session';
 import { Confirm, Empty, ErrorBox, Field, FormError, Loading, PageHead, Panel, useApi, useSubmitKey, useToast } from '../components/ui';
+import { NarrationInput } from '../components/narration';
 
 const SOURCE: Record<string, string> = {
   manual: 'Manual journal', receipt: 'Receipt', dispatch: 'Dispatch', reversal: 'Reversal', opening: 'Opening balance', import_opening: 'Opening balance', import_cashbook: 'Cash book import',
@@ -203,7 +204,7 @@ export function NewJournal() {
         <div className="stack">
           <div className="form-grid">
             <Field label="Date"><input type="date" className="input" value={date} max={me!.businessDate} onChange={(e) => setDate(e.target.value)} /></Field>
-            <Field label="Narration"><input className="input" value={narration} onChange={(e) => setNarration(e.target.value)} placeholder="What this entry is for" /></Field>
+            <Field label="Narration"><NarrationInput value={narration} onChange={setNarration} placeholder="What this entry is for" /></Field>
           </div>
           <div className="table-wrap">
             <table className="t">

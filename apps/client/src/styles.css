@@ -328,3 +328,7 @@ td.short { background: var(--amber-bg); }
 .demo-picker .mono { white-space: nowrap; word-break: normal; }
 @media (max-width: 860px) { .demo-band { position: sticky; top: 54px; z-index: 29; } }
 .trial-band { font-weight: 600; }
+
+/* A button that reads as a link (table cells that open something on the same screen). */
+.linklike { background: none; border: 0; padding: 0; color: var(--a700); text-decoration: underline; text-underline-offset: 3px; cursor: pointer; font: inherit; text-align: left; }
+:root[data-theme='dark'] .linklike { color: var(--a400); }

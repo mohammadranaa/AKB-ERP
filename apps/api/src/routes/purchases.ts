@@ -45,7 +45,26 @@ const InvoiceInput = z.object({
   invoiceDate: DateStr.optional(),
   bags: z.number().int().positive(),
   /** Defaults to bags x (rate + BG charge). Enter the company's figure when it differs. */
-  amount: Amount.optional()
+  amount: Amount.optional(),
+  truckNo: z.string().trim().max(30).nullish(),
+  biltyNo: z.string().trim().max(40).nullish(),
+  gatePassNo: z.string().trim().max(40).nullish(),
+  /** The figures printed on the company's invoice. When given, gross - discount + GST + AIT + freight is the amount. */
+  breakdown: z
+    .object({
+      gross: Amount,
+      discount: AmountOrZero.default('0.00'),
+      gst: AmountOrZero.default('0.00'),
+      ait: AmountOrZero.default('0.00'),
+      freight: AmountOrZero.default('0.00')
+    })
+    .nullish()
+});
+
+const CheckInput = z.object({
+  result: z.enum(['ok', 'differs']),
+  rateFound: Amount.nullish(),
+  note: z.string().trim().max(500).nullish()
 });
 
 /** Due date as finance works it out today: invoice date + credit days - 1 (same day when there is no credit). */
@@ -135,7 +154,9 @@ export async function purchaseRoutes(app: FastifyInstance) {
         status: z.enum(['open', 'closed', 'cancelled']).optional(),
         supplierId: z.coerce.number().int().optional(),
         from: DateStr.optional(),
-        to: DateStr.optional()
+        to: DateStr.optional(),
+        /** Orders the company has not given a CO number yet (EduSoft "empty CO No"). */
+        emptyCo: z.enum(['true', 'false']).optional()
       })
       .parse(req.query);
     return app.read(req, (c) =>
@@ -144,8 +165,9 @@ export async function purchaseRoutes(app: FastifyInstance) {
         `${ORDER_LIST_SQL}
           where ($1::text is null or o.status = $1) and ($2::int is null or o.supplier_id = $2)
             and ($3::date is null or o.order_date >= $3) and ($4::date is null or o.order_date <= $4)
+            and (not $5::boolean or (o.company_order_no is null and o.status <> 'cancelled'))
           order by o.order_date desc, o.id desc limit 500`,
-        [q.status ?? null, q.supplierId ?? null, q.from ?? null, q.to ?? null]
+        [q.status ?? null, q.supplierId ?? null, q.from ?? null, q.to ?? null, q.emptyCo === 'true']
       )
     );
   });
@@ -158,8 +180,11 @@ export async function purchaseRoutes(app: FastifyInstance) {
       const invoices = await many(
         c,
         `select i.id, i.invoice_no, i.invoice_date, i.bags, i.amount, i.due_date, i.journal_entry_id, e.entry_no,
-                e.reversed_by is not null as reversed, u.full_name as created_by_name
+                e.reversed_by is not null as reversed, u.full_name as created_by_name,
+                i.truck_no, i.bilty_no, i.gate_pass_no, i.gross, i.discount, i.gst, i.ait, i.freight,
+                ck.result as check_result, ck.rate_found as check_rate, ck.note as check_note, cu.full_name as checked_by_name, ck.checked_at
            from company_invoices i join journal_entries e on e.id = i.journal_entry_id join users u on u.id = i.created_by
+           left join company_invoice_checks ck on ck.invoice_id = i.id left join users cu on cu.id = ck.checked_by
           where i.company_order_id = $1 order by i.invoice_date, i.id`,
         [id]
       );
@@ -279,9 +304,23 @@ export async function purchaseRoutes(app: FastifyInstance) {
       if (o.status !== 'open') throw rule(`Order ${o.order_no} is ${o.status}`);
       const dup = await maybeOne(c, 'select 1 from company_invoices where company_order_id = $1 and invoice_no = $2', [id, b.invoiceNo]);
       if (dup) throw rule(`Invoice ${b.invoiceNo} is already recorded on this order`);
-      const amount = b.amount ?? fromPaisa(BigInt(b.bags) * (toPaisa(o.rate) + toPaisa(o.bg_charge_per_bag)));
+      const bd = b.breakdown ?? null;
+      let amount: string;
+      if (bd) {
+        const net = toPaisa(bd.gross) - toPaisa(bd.discount) + toPaisa(bd.gst) + toPaisa(bd.ait) + toPaisa(bd.freight);
+        if (net <= 0n) throw rule('The invoice total must be more than zero');
+        if (b.amount && toPaisa(b.amount) !== net) {
+          throw rule(`Gross - discount + GST + AIT + freight is Rs ${fromPaisa(net)}, not Rs ${b.amount}`);
+        }
+        amount = fromPaisa(net);
+      } else {
+        amount = b.amount ?? fromPaisa(BigInt(b.bags) * (toPaisa(o.rate) + toPaisa(o.bg_charge_per_bag)));
+      }
       const due = dueDate(date, o.credit_days);
       const co = o.company_order_no ? `, CO ${o.company_order_no}` : '';
+      const memo = `${o.order_no} inv ${b.invoiceNo}`;
+      // Purchases carry the goods cost (gross - discount + freight); GST and AIT go to their own accounts.
+      const cost = bd ? fromPaisa(toPaisa(amount) - toPaisa(bd.gst) - toPaisa(bd.ait)) : amount;
       const entry = await postEntry(c, {
         firmId: o.firm_id,
         businessDate: date,
@@ -290,20 +329,70 @@ export async function purchaseRoutes(app: FastifyInstance) {
         sourceId: o.order_no,
         createdBy: req.user!.id,
         lines: [
-          { accountId: await accountId(c, ACC.purchases), debit: amount, branchId: o.location_id, memo: `${o.order_no} inv ${b.invoiceNo}` },
-          { accountId: await accountId(c, ACC.payables), credit: amount, partyId: o.supplier_id, memo: `${o.order_no} inv ${b.invoiceNo}, due ${due}` }
+          { accountId: await accountId(c, ACC.purchases), debit: cost, branchId: o.location_id, memo },
+          ...(bd && toPaisa(bd.gst) > 0n ? [{ accountId: await accountId(c, ACC.inputTax), debit: bd.gst, memo: `GST ${memo}` }] : []),
+          ...(bd && toPaisa(bd.ait) > 0n ? [{ accountId: await accountId(c, ACC.advanceTaxPaid), debit: bd.ait, memo: `AIT ${memo}` }] : []),
+          { accountId: await accountId(c, ACC.payables), credit: amount, partyId: o.supplier_id, memo: `${memo}, due ${due}` }
         ]
       });
       const r = await one<{ id: string }>(
         c,
-        `insert into company_invoices(company_order_id, invoice_no, invoice_date, bags, amount, due_date, journal_entry_id, created_by)
-         values ($1,$2,$3,$4,$5,$6,$7,$8) returning id`,
-        [id, b.invoiceNo, date, b.bags, amount, due, entry.id, req.user!.id]
+        `insert into company_invoices(company_order_id, invoice_no, invoice_date, bags, amount, due_date, journal_entry_id, created_by,
+                                      truck_no, bilty_no, gate_pass_no, gross, discount, gst, ait, freight)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) returning id`,
+        [id, b.invoiceNo, date, b.bags, amount, due, entry.id, req.user!.id, b.truckNo ?? null, b.biltyNo ?? null, b.gatePassNo ?? null,
+          bd?.gross ?? null, bd?.discount ?? '0', bd?.gst ?? '0', bd?.ait ?? '0', bd?.freight ?? '0']
       );
       await audit(c, req.user!.id, 'create', 'company_invoice', r.id, { order: o.order_no, ...b, amount, due, entryNo: entry.entryNo });
       return { id: r.id, entryNo: entry.entryNo, amount, dueDate: due };
     });
   });
+
+  // A second person checks a company invoice against the order (EduSoft "purchase invoice verification").
+  app.post('/invoices/:id/check', { preHandler: requirePerm('purchase.verify') }, async (req) => {
+    const { id } = z.object({ id: z.coerce.number().int() }).parse(req.params);
+    const b = CheckInput.parse(req.body);
+    if (b.result === 'differs' && !b.note) throw rule('Say what differs from the order');
+    return app.mutate(req, 'company-invoices.check', async (c) => {
+      const inv = await maybeOne<{ created_by: number; invoice_no: string; reversed: boolean }>(
+        c,
+        `select i.created_by, i.invoice_no, e.reversed_by is not null as reversed
+           from company_invoices i join journal_entries e on e.id = i.journal_entry_id where i.id = $1`,
+        [id]
+      );
+      if (!inv) throw notFound('Company invoice');
+      if (inv.reversed) throw rule('This invoice has been reversed');
+      if (inv.created_by === req.user!.id) throw rule('The person who entered an invoice cannot check it');
+      const done = await maybeOne(c, 'select 1 from company_invoice_checks where invoice_id = $1', [id]);
+      if (done) throw rule(`Invoice ${inv.invoice_no} has already been checked`);
+      await c.query(
+        'insert into company_invoice_checks(invoice_id, result, rate_found, note, checked_by) values ($1,$2,$3,$4,$5)',
+        [id, b.result, b.rateFound ?? null, b.note ?? null, req.user!.id]
+      );
+      await audit(c, req.user!.id, 'check', 'company_invoice', id, b);
+      return { id, result: b.result };
+    });
+  });
+
+  // Company invoices waiting for (or failing) the second-person check.
+  app.get('/invoices/to-check', { preHandler: requirePerm('purchase.verify', 'purchase.read') }, async (req) =>
+    app.read(req, (c) =>
+      many(
+        c,
+        `select i.id, i.invoice_no, i.invoice_date, i.bags, i.amount, i.gross, i.discount, i.gst, i.ait, i.freight,
+                i.truck_no, i.bilty_no, i.gate_pass_no, e.entry_no,
+                o.id as company_order_id, o.order_no, o.company_order_no, o.rate, o.bg_charge_per_bag,
+                i.bags * (o.rate + o.bg_charge_per_bag) as expected, s.name_en as supplier_name, p.name_en as product_name,
+                u.full_name as created_by_name, i.created_by, ck.result as check_result, ck.note as check_note
+           from company_invoices i join journal_entries e on e.id = i.journal_entry_id
+           join company_orders o on o.id = i.company_order_id join parties s on s.id = o.supplier_id
+           join products p on p.id = o.product_id join users u on u.id = i.created_by
+           left join company_invoice_checks ck on ck.invoice_id = i.id
+          where e.reversed_by is null and (ck.id is null or ck.result = 'differs')
+          order by ck.id is not null, i.invoice_date, i.id limit 500`
+      )
+    )
+  );
 
   // For the goods-receipt screen: open orders and what is left to receive, without money.
   app.get('/open-for-receipt', { preHandler: requirePerm('stock.receive') }, async (req) =>

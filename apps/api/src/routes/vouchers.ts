@@ -265,6 +265,8 @@ export async function voucherRoutes(app: FastifyInstance) {
         businessDate: date,
         narration: `${b.narration}${ref}`,
         sourceType: b.kind === 'payment' ? 'payment_voucher' : 'receipt_voucher',
+        // Bank and DCF vouchers are numbered BPV/BRV as in EduSoft; cash ones CPV/CRV.
+        docPrefix: money.control === 'cash' ? null : b.kind === 'payment' ? 'BPV' : 'BRV',
         createdBy: req.user!.id,
         lines: [
           ...lines,
@@ -282,6 +284,10 @@ export async function voucherRoutes(app: FastifyInstance) {
         await allocateToOrders(c, v.id, party.id, total, b.allocations, req.user!.id);
       }
       if (b.attachment) await saveAttachment(c, v.id, b.attachment, req.user!.id);
+      // A cheque written on one of AKB's bank accounts uses up a leaf of its cheque book.
+      if (b.kind === 'payment' && b.mode === 'cheque' && money.control === 'bank' && b.referenceNo) {
+        await useChequeLeaf(c, money.id, b.referenceNo, v.id, req.user!.id);
+      }
       await audit(c, req.user!.id, 'create', b.kind === 'payment' ? 'payment_voucher' : 'receipt_voucher', v.id, {
         entryNo: entry.entryNo, amount, mode: b.mode, referenceNo: b.referenceNo, partyId: party?.id, allocations: b.allocations,
         attachment: !!b.attachment
@@ -362,6 +368,320 @@ export async function voucherRoutes(app: FastifyInstance) {
       });
       await audit(c, req.user!.id, 'submit', 'opening_voucher', e.id, { date: b.businessDate, lines: lines.length });
       return { id: e.id, status: 'pending_approval' };
+    });
+  });
+}
+
+/** Record that a cheque leaf of AKB's own cheque book was used. Books are optional: a cheque with no book is let through. */
+export async function useChequeLeaf(c: Db, bankAccountId: number, reference: string, voucherId: string | null, userId: number) {
+  const m = /^([A-Za-z]*)[\s-]*0*(\d{1,15})$/.exec(reference.trim());
+  if (!m) return;
+  const prefix = m[1] ? m[1].toUpperCase() : null;
+  const leaf = BigInt(m[2]!);
+  const book = await maybeOne<{ id: number }>(
+    c,
+    `select id from cheque_books where bank_account_id = $1 and first_leaf <= $2 and last_leaf >= $2
+        and ($3::text is null or upper(coalesce(prefix,'')) = $3 or prefix is null)
+      order by (upper(coalesce(prefix,'')) = coalesce($3,'')) desc limit 1`,
+    [bankAccountId, leaf.toString(), prefix]
+  );
+  if (!book) return;
+  const used = await maybeOne<{ status: string }>(c, 'select status from cheque_leaves where cheque_book_id = $1 and leaf_no = $2', [book.id, leaf.toString()]);
+  if (used) throw rule(`Cheque ${reference} has already been ${used.status === 'used' ? 'used' : 'cancelled'}`);
+  await c.query('insert into cheque_leaves(cheque_book_id, leaf_no, status, voucher_id, created_by) values ($1,$2,$3,$4,$5)', [
+    book.id, leaf.toString(), 'used', voucherId, userId
+  ]);
+}
+
+/** The July–June year a date falls in, and its first and last day: "2026-27" → 2026-07-01 .. 2027-06-30. */
+export function fiscalYearRange(fy: string): { from: string; to: string } {
+  const start = Number(fy.slice(0, 4));
+  return { from: `${start}-07-01`, to: `${start + 1}-06-30` };
+}
+
+/** Income and expense balances of one agency up to a date, closed to retained earnings. */
+async function closingLines(c: Db, firm: number, to: string) {
+  const rows = await many<{ account_id: number; code: string; name: string; type: string; balance: string }>(
+    c,
+    `select a.id as account_id, a.code, a.name, a.type, sum(pl.credit - pl.debit) as balance
+       from posted_lines pl join accounts a on a.id = pl.account_id
+      where a.type in ('income','expense') and pl.firm_id = $1 and pl.business_date <= $2
+      group by a.id, a.code, a.name, a.type having sum(pl.credit - pl.debit) <> 0
+      order by a.code`,
+    [firm, to]
+  );
+  let profit = 0n;
+  for (const r of rows) profit += toPaisa(r.balance);
+  return { rows, profit: fromPaisa(profit) };
+}
+
+export async function moneyRoutes(app: FastifyInstance) {
+  const { config } = app.deps;
+  const DateQ = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+
+  // ---------------- Cheque books ----------------
+  app.get('/cheque-books', { preHandler: requirePerm('voucher.create', 'ledger.read') }, async (req) =>
+    app.read(req, (c) =>
+      many(
+        c,
+        `select b.*, a.code as account_code, a.name as account_name, u.full_name as created_by_name,
+                (b.last_leaf - b.first_leaf + 1)::int as leaves,
+                (select count(*) from cheque_leaves l where l.cheque_book_id = b.id and l.status = 'used')::int as used,
+                (select count(*) from cheque_leaves l where l.cheque_book_id = b.id and l.status = 'cancelled')::int as cancelled,
+                (select min(n) from generate_series(b.first_leaf, b.last_leaf) n
+                  where not exists (select 1 from cheque_leaves l where l.cheque_book_id = b.id and l.leaf_no = n)) as next_leaf
+           from cheque_books b join accounts a on a.id = b.bank_account_id join users u on u.id = b.created_by
+          order by a.code, b.first_leaf`
+      )
+    )
+  );
+
+  app.get('/cheque-books/:id', { preHandler: requirePerm('voucher.create', 'ledger.read') }, async (req) => {
+    const { id } = z.object({ id: z.coerce.number().int() }).parse(req.params);
+    return app.read(req, async (c) => {
+      const b = await maybeOne(
+        c,
+        `select b.*, a.code as account_code, a.name as account_name from cheque_books b join accounts a on a.id = b.bank_account_id where b.id = $1`,
+        [id]
+      );
+      if (!b) throw notFound('Cheque book');
+      const leaves = await many(
+        c,
+        `select n as leaf_no, l.status, l.reason, l.created_at, u.full_name as by_name, v.id as voucher_id, e.entry_no, v.amount,
+                p.name_en as party_name, v.business_date
+           from cheque_books b cross join generate_series(b.first_leaf, b.last_leaf) n
+           left join cheque_leaves l on l.cheque_book_id = b.id and l.leaf_no = n
+           left join users u on u.id = l.created_by
+           left join cash_vouchers v on v.id = l.voucher_id left join journal_entries e on e.id = v.journal_entry_id
+           left join parties p on p.id = v.party_id
+          where b.id = $1 order by n`,
+        [id]
+      );
+      return { ...b, leaves };
+    });
+  });
+
+  app.post('/cheque-books', { preHandler: requirePerm('voucher.create') }, async (req) => {
+    const b = z
+      .object({
+        bankAccountId: z.number().int(),
+        prefix: z.string().trim().regex(/^[A-Za-z]{0,6}$/, 'The prefix is letters only').nullish(),
+        firstLeaf: z.number().int().positive(),
+        lastLeaf: z.number().int().positive(),
+        receivedDate: DateQ.optional(),
+        note: z.string().trim().max(300).nullish()
+      })
+      .parse(req.body);
+    if (b.lastLeaf < b.firstLeaf) throw rule('The last leaf comes before the first');
+    if (b.lastLeaf - b.firstLeaf >= 1000) throw rule('A cheque book has at most 1,000 leaves');
+    return app.mutate(req, 'cheque-books.create', async (c) => {
+      const r = await one<{ id: number }>(
+        c,
+        `insert into cheque_books(bank_account_id, prefix, first_leaf, last_leaf, received_date, note, created_by)
+         values ($1,$2,$3,$4,$5,$6,$7) returning id`,
+        [b.bankAccountId, b.prefix ? b.prefix.toUpperCase() : null, b.firstLeaf, b.lastLeaf, b.receivedDate ?? app.today(), b.note ?? null, req.user!.id]
+      );
+      await audit(c, req.user!.id, 'create', 'cheque_book', r.id, b);
+      return { id: r.id };
+    });
+  });
+
+  app.post('/cheque-books/:id/cancel-leaf', { preHandler: requirePerm('voucher.create') }, async (req) => {
+    const { id } = z.object({ id: z.coerce.number().int() }).parse(req.params);
+    const b = z.object({ leafNo: z.number().int().positive(), reason: z.string().trim().min(3, 'Give the reason').max(300) }).parse(req.body);
+    return app.mutate(req, 'cheque-books.cancel-leaf', async (c) => {
+      const book = await maybeOne(c, 'select id from cheque_books where id = $1', [id]);
+      if (!book) throw notFound('Cheque book');
+      const used = await maybeOne<{ status: string }>(c, 'select status from cheque_leaves where cheque_book_id = $1 and leaf_no = $2', [id, b.leafNo]);
+      if (used) throw rule(`Leaf ${b.leafNo} is already ${used.status}`);
+      await c.query('insert into cheque_leaves(cheque_book_id, leaf_no, status, reason, created_by) values ($1,$2,$3,$4,$5)', [
+        id, b.leafNo, 'cancelled', b.reason, req.user!.id
+      ]);
+      await audit(c, req.user!.id, 'cancel_leaf', 'cheque_book', id, b);
+      return { id, leafNo: b.leafNo };
+    });
+  });
+
+  // ---------------- Transfers between cash and bank accounts (TV) ----------------
+  app.get('/transfers', { preHandler: requirePerm('voucher.create', 'ledger.read') }, async (req) => {
+    const q = z.object({ from: DateQ.optional(), to: DateQ.optional() }).parse(req.query);
+    return app.read(req, (c) =>
+      many(
+        c,
+        `select t.*, fa.code as from_code, fa.name as from_name, ta.code as to_code, ta.name as to_name,
+                ff.code as from_firm, tf.code as to_firm, e1.entry_no as from_entry_no, e2.entry_no as to_entry_no,
+                e1.reversed_by is not null as reversed, u.full_name as created_by_name
+           from fund_transfers t join accounts fa on fa.id = t.from_account_id join accounts ta on ta.id = t.to_account_id
+           join journal_entries e1 on e1.id = t.from_entry_id left join journal_entries e2 on e2.id = t.to_entry_id
+           join firms ff on ff.id = e1.firm_id left join firms tf on tf.id = coalesce(e2.firm_id, e1.firm_id)
+           join users u on u.id = t.created_by
+          where ($1::date is null or t.business_date >= $1) and ($2::date is null or t.business_date <= $2)
+          order by t.business_date desc, t.id desc limit 500`,
+        [q.from ?? null, q.to ?? null]
+      )
+    );
+  });
+
+  app.post('/transfers', { preHandler: requirePerm('voucher.create') }, async (req) => {
+    const b = z
+      .object({
+        businessDate: DateQ.optional(),
+        fromAccountId: z.number().int(),
+        toAccountId: z.number().int(),
+        amount: Amount,
+        mode: z.enum(['cash', 'cheque', 'online', 'dd']),
+        referenceNo: z.string().trim().max(60).nullish(),
+        narration: z.string().trim().min(3).max(500)
+      })
+      .parse(req.body);
+    if (b.fromAccountId === b.toAccountId) throw rule('Choose two different accounts');
+    if (b.mode !== 'cash' && !b.referenceNo) throw rule('Enter the cheque or transaction number');
+    const date = b.businessDate ?? app.today();
+    return app.mutate(req, 'transfers.create', async (c) => {
+      const from = await loadAccount(c, b.fromAccountId);
+      const to = await loadAccount(c, b.toAccountId);
+      for (const a of [from, to]) {
+        if (a.control !== 'cash' && a.control !== 'bank') throw rule(`${a.code} ${a.name} is not a cash or bank account`);
+      }
+      if (b.mode === 'cash' && from.control !== 'cash' && to.control !== 'cash') throw rule('A cash transfer has cash on one side');
+      if (b.mode === 'cheque' && from.control !== 'bank') throw rule('A cheque is drawn on a bank account');
+      const def = await firmId(c, config.FIRM_CODE);
+      const fromFirm = from.firm_id ?? def;
+      const toFirm = to.firm_id ?? def;
+      const ref = b.referenceNo ? ` (${b.mode.toUpperCase()} ${b.referenceNo})` : '';
+      let toEntry: { id: string; entryNo: string | null } | null = null;
+      let fromEntry: { id: string; entryNo: string | null };
+      if (fromFirm === toFirm) {
+        fromEntry = await postEntry(c, {
+          firmId: fromFirm, businessDate: date, narration: `${b.narration}${ref}`, sourceType: 'transfer', createdBy: req.user!.id,
+          lines: [
+            { accountId: to.id, debit: b.amount, memo: `From ${from.code} ${from.name}` },
+            { accountId: from.id, credit: b.amount, memo: `To ${to.code} ${to.name}` }
+          ]
+        });
+      } else {
+        // Between agencies: each agency's books show what it owes or is owed through the inter-agency account.
+        const ia = await accountId(c, ACC.interAgency);
+        fromEntry = await postEntry(c, {
+          firmId: fromFirm, businessDate: date, narration: `${b.narration}${ref} (to another agency)`, sourceType: 'transfer', createdBy: req.user!.id,
+          lines: [
+            { accountId: ia, debit: b.amount, memo: `To ${to.code} ${to.name}` },
+            { accountId: from.id, credit: b.amount, memo: `To ${to.code} ${to.name}` }
+          ]
+        });
+        toEntry = await postEntry(c, {
+          firmId: toFirm, businessDate: date, narration: `${b.narration}${ref} (from another agency)`, sourceType: 'transfer', createdBy: req.user!.id,
+          lines: [
+            { accountId: to.id, debit: b.amount, memo: `From ${from.code} ${from.name}` },
+            { accountId: ia, credit: b.amount, memo: `From ${from.code} ${from.name}` }
+          ]
+        });
+      }
+      const t = await one<{ id: string }>(
+        c,
+        `insert into fund_transfers(business_date, from_account_id, to_account_id, amount, mode, reference_no, narration, from_entry_id, to_entry_id, created_by)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning id`,
+        [date, from.id, to.id, b.amount, b.mode, b.referenceNo ?? null, b.narration, fromEntry.id, toEntry?.id ?? null, req.user!.id]
+      );
+      if (b.mode === 'cheque' && b.referenceNo) await useChequeLeaf(c, from.id, b.referenceNo, null, req.user!.id);
+      await audit(c, req.user!.id, 'create', 'transfer', t.id, { ...b, entryNo: fromEntry.entryNo, toEntryNo: toEntry?.entryNo ?? null });
+      return { id: t.id, entryNo: fromEntry.entryNo, toEntryNo: toEntry?.entryNo ?? null };
+    });
+  });
+
+  // ---------------- Voucher remarks (ready-made narrations) ----------------
+  app.get('/voucher-remarks', { preHandler: requirePerm('voucher.create', 'ledger.read', 'journal.create') }, async (req) =>
+    app.read(req, (c) => many(c, 'select * from voucher_remarks order by active desc, short_word'))
+  );
+
+  const RemarkInput = z.object({
+    shortWord: z.string().trim().min(1).max(20),
+    description: z.string().trim().min(3).max(300),
+    active: z.boolean().default(true)
+  });
+
+  app.post('/voucher-remarks', { preHandler: requirePerm('voucher.create') }, async (req) => {
+    const b = RemarkInput.parse(req.body);
+    return app.mutate(req, 'voucher-remarks.create', async (c) => {
+      const dup = await maybeOne(c, 'select 1 from voucher_remarks where lower(short_word) = lower($1)', [b.shortWord]);
+      if (dup) throw rule(`"${b.shortWord}" is already used`);
+      const r = await one<{ id: number }>(
+        c, 'insert into voucher_remarks(short_word, description, active, created_by) values ($1,$2,$3,$4) returning id',
+        [b.shortWord, b.description, b.active, req.user!.id]);
+      await audit(c, req.user!.id, 'create', 'voucher_remark', r.id, b);
+      return { id: r.id };
+    });
+  });
+
+  app.put('/voucher-remarks/:id', { preHandler: requirePerm('voucher.create') }, async (req) => {
+    const { id } = z.object({ id: z.coerce.number().int() }).parse(req.params);
+    const b = RemarkInput.parse(req.body);
+    return app.mutate(req, 'voucher-remarks.update', async (c) => {
+      const before = await maybeOne(c, 'select * from voucher_remarks where id = $1', [id]);
+      if (!before) throw notFound('Remark');
+      const dup = await maybeOne(c, 'select 1 from voucher_remarks where lower(short_word) = lower($1) and id <> $2', [b.shortWord, id]);
+      if (dup) throw rule(`"${b.shortWord}" is already used`);
+      await c.query('update voucher_remarks set short_word=$2, description=$3, active=$4 where id=$1', [id, b.shortWord, b.description, b.active]);
+      await audit(c, req.user!.id, 'update', 'voucher_remark', id, { before, after: b });
+      return { id };
+    });
+  });
+
+  // ---------------- Year-end closing (CLV) ----------------
+  const Fy = z.string().regex(/^\d{4}-\d{2}$/).refine((v) => (Number(v.slice(0, 4)) + 1) % 100 === Number(v.slice(5)), 'A year is written like 2025-26');
+
+  app.get('/year-close', { preHandler: requirePerm('year.close', 'ledger.read') }, async (req) => {
+    const q = z.object({ fiscalYear: Fy }).parse(req.query);
+    const { from, to } = fiscalYearRange(q.fiscalYear);
+    return app.read(req, async (c) => {
+      const firms = await many<{ id: number; code: string; name: string }>(c, 'select id, code, name from firms order by id');
+      const out = [];
+      for (const f of firms) {
+        const done = await maybeOne<{ entry_no: string; profit: string; closing_date: string }>(
+          c,
+          `select e.entry_no, y.profit, y.closing_date from year_closings y join journal_entries e on e.id = y.journal_entry_id
+            where y.fiscal_year = $1 and y.firm_id = $2`,
+          [q.fiscalYear, f.id]
+        );
+        const { rows, profit } = await closingLines(c, f.id, to);
+        out.push({ firm: f, closed: done, profit: done ? done.profit : profit, accounts: rows });
+      }
+      return { fiscalYear: q.fiscalYear, from, to, ended: app.today() > to, firms: out };
+    });
+  });
+
+  app.post('/year-close', { preHandler: requirePerm('year.close') }, async (req) => {
+    const b = z.object({ fiscalYear: Fy, firmId: z.number().int() }).parse(req.body);
+    const { to } = fiscalYearRange(b.fiscalYear);
+    if (app.today() <= to) throw rule(`The year ${b.fiscalYear} ends on ${to}; it can be closed after that`);
+    return app.mutate(req, 'year-close', async (c) => {
+      const f = await maybeOne<{ code: string }>(c, 'select code from firms where id = $1', [b.firmId]);
+      if (!f) throw notFound('Agency');
+      const done = await maybeOne(c, 'select 1 from year_closings where fiscal_year = $1 and firm_id = $2', [b.fiscalYear, b.firmId]);
+      if (done) throw rule(`${f.code} is already closed for ${b.fiscalYear}`);
+      const { rows, profit } = await closingLines(c, b.firmId, to);
+      if (rows.length === 0) throw rule(`${f.code} has no income or expenses to close for ${b.fiscalYear}`);
+      const re = await accountId(c, ACC.retainedEarnings);
+      const p = toPaisa(profit);
+      const lines = rows.map((r) => {
+        const bal = toPaisa(r.balance); // credit balance positive
+        return bal > 0n
+          ? { accountId: r.account_id, debit: fromPaisa(bal), memo: `Close ${b.fiscalYear}` }
+          : { accountId: r.account_id, credit: fromPaisa(-bal), memo: `Close ${b.fiscalYear}` };
+      });
+      if (p !== 0n) {
+        lines.push(p > 0n ? { accountId: re, credit: fromPaisa(p), memo: `Profit ${b.fiscalYear}` } : { accountId: re, debit: fromPaisa(-p), memo: `Loss ${b.fiscalYear}` });
+      }
+      const e = await postEntry(c, {
+        firmId: b.firmId, businessDate: to, narration: `Year-end closing ${b.fiscalYear} (${f.code}): income and expenses to retained earnings`,
+        sourceType: 'closing', sourceId: b.fiscalYear, createdBy: req.user!.id, lines
+      });
+      await c.query(
+        'insert into year_closings(fiscal_year, firm_id, closing_date, profit, journal_entry_id, created_by) values ($1,$2,$3,$4,$5,$6)',
+        [b.fiscalYear, b.firmId, to, profit, e.id, req.user!.id]
+      );
+      await audit(c, req.user!.id, 'close_year', 'firm', b.firmId, { fiscalYear: b.fiscalYear, profit, entryNo: e.entryNo });
+      return { entryNo: e.entryNo, profit };
     });
   });
 }

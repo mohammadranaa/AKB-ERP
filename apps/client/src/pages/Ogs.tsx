@@ -82,7 +82,7 @@ export function OgDetail() {
   const money = can('money.read');
   const { data: o, error, loading, reload } = useApi(() => api.get(`/api/ogs/${id}`), [id]);
   const [tab, setTab] = useState<'overview' | 'activity'>('overview');
-  const [dialog, setDialog] = useState<null | 'approve' | 'reject' | 'cancel' | 'dispatch' | 'return' | 'discount'>(null);
+  const [dialog, setDialog] = useState<null | 'approve' | 'reject' | 'cancel' | 'dispatch' | 'return' | 'discount' | 'manual'>(null);
   const [photosOf, setPhotosOf] = useState<any>(null);
   if (loading && !o) return <Loading />;
   if (error) return <ErrorBox error={error} onRetry={reload} />;
@@ -171,6 +171,10 @@ export function OgDetail() {
                   <tr><td className="muted">Created</td><td>{o.created_by_name} · {dt(o.created_at)}</td></tr>
                   <tr><td className="muted">Decision</td><td>{o.decided_by_name ? `${o.decided_by_name} · ${dt(o.decided_at)}` : '—'}{o.decision_comment && <div className="small muted">“{o.decision_comment}”</div>}</td></tr>
                   {o.rep_name && <tr><td className="muted">Sales rep</td><td>{o.rep_name}</td></tr>}
+                  <tr><td className="muted">Manual invoice no.</td><td>{o.manual_invoice_no ?? '—'}
+                    {o.og_no && o.status !== 'cancelled' && (can('og.create') || can('dispatch.create')) && <button className="btn btn-sm" style={{ marginLeft: 8 }} onClick={() => setDialog('manual')}>{o.manual_invoice_no ? 'Change' : 'Add'}</button>}
+                  </td></tr>
+                  {(o.taxes ?? []).length > 0 && <tr><td className="muted">Taxes charged</td><td>{o.taxes.map((t: any) => `${t.name} ${Number(t.rate)}%`).join(' · ')}</td></tr>}
                 </tbody>
               </table>
             </Panel>
@@ -204,6 +208,9 @@ export function OgDetail() {
                     <tr key={`f${x.id}`}><td colSpan={4}>{Number(x.freight_value) > 0 ? 'Freight added to the customer' : 'Freight paid by the customer'} ({x.dispatch_no})</td><td className="num">{Number(x.freight_value) > 0 ? '' : '−'}{rs(Math.abs(Number(x.freight_value)))}</td></tr>
                   ))}
                   {Number(o.discount) > 0 && <tr><td colSpan={4}>Discount</td><td className="num">−{rs(o.discount)}</td></tr>}
+                  {(o.taxes ?? []).length > 0 && (
+                    <tr><td colSpan={4}>{o.taxes.map((t: any) => `${t.name} ${Number(t.rate)}%`).join(' + ')} <span className="muted small">(net of returns; charged on each dispatch)</span></td><td className="num">{rs(o.tax_value)}</td></tr>
+                  )}
                   {(o.adjustments ?? []).map((a: any) => (
                     <tr key={`a${a.id}`}><td colSpan={4}>{a.kind === 'return' ? `Sales return ${a.adj_no} · ${bags(a.bags)} bags to ${a.branch_code}` : `Rate difference ${a.adj_no}`} <span className="muted small">({a.reason})</span></td><td className="num">−{rs(a.amount)}</td></tr>
                   ))}
@@ -304,6 +311,12 @@ export function OgDetail() {
       {dialog === 'dispatch' && <DispatchForm og={o} onClose={() => setDialog(null)} onDone={reload} />}
       {dialog === 'return' && <ReturnForm og={o} onClose={() => setDialog(null)} onDone={reload} />}
       {dialog === 'discount' && <DiscountForm og={o} onClose={() => setDialog(null)} onDone={reload} />}
+      {dialog === 'manual' && (
+        <Confirm title="Manual invoice number" confirmLabel="Save" needComment="Invoice number on the customer's paper copy"
+          body="This number is printed on the OG and shown in the sales and tax registers."
+          onClose={() => setDialog(null)}
+          onConfirm={async (no) => { await api.put(`/api/ogs/${o.id}/manual-invoice-no`, { manualInvoiceNo: no || null }); reload(); }} />
+      )}
       {photosOf && <DispatchPhotos dispatchId={photosOf.id} title={`Loading photos · ${photosOf.dispatch_no}`} onClose={() => setPhotosOf(null)} />}
     </>
   );

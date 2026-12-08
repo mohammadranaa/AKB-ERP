@@ -21,6 +21,8 @@ export interface PostingInput {
   createdBy: number;
   approvedBy?: number | null;
   status?: 'posted' | 'draft' | 'pending_approval';
+  /** Voucher prefix when it does not follow from the source type (BPV, BRV). */
+  docPrefix?: string | null;
   lines: PostingLine[];
 }
 
@@ -41,8 +43,8 @@ export async function postEntry(c: Db, input: PostingInput): Promise<{ id: strin
   }
   const e = await one<{ id: string; entry_no: string | null }>(
     c,
-    `insert into journal_entries(firm_id, business_date, narration, source_type, source_id, status, created_by, approved_by, approved_at)
-     values ($1,$2,$3,$4,$5,$6,$7,$8, case when $8::int is null then null else now() end)
+    `insert into journal_entries(firm_id, business_date, narration, source_type, source_id, status, created_by, approved_by, approved_at, doc_prefix)
+     values ($1,$2,$3,$4,$5,$6,$7,$8, case when $8::int is null then null else now() end, $9)
      returning id, entry_no`,
     [
       input.firmId,
@@ -52,7 +54,8 @@ export async function postEntry(c: Db, input: PostingInput): Promise<{ id: strin
       input.sourceId ?? null,
       input.status ?? 'posted',
       input.createdBy,
-      input.approvedBy ?? null
+      input.approvedBy ?? null,
+      input.docPrefix ?? null
     ]
   );
   let n = 1;
@@ -98,7 +101,12 @@ export const ACC = {
   marginMoney: '1600',
   borrowings: '2200',
   suspense: '9999',
-  openingEquity: '3300'
+  openingEquity: '3300',
+  retainedEarnings: '3400',
+  inputTax: '1450',
+  advanceTaxPaid: '1460',
+  interAgency: '1900',
+  lateCharges: '5340'
 } as const;
 
 export async function firmId(c: Db, code: string): Promise<number> {

@@ -73,3 +73,21 @@ export function formatPkr(value: string | bigint): string {
   const rest = w.slice(0, -3).replace(/\B(?=(\d{2})+(?!\d))/g, ',');
   return `${neg ? '-' : ''}${rest ? rest + ',' : ''}${last3}.${frac}`;
 }
+
+/** A rate in percent with up to 4 decimals ("17", "0.5", "2.2500"), as an integer of ten-thousandths of a percent. */
+export function rateUnits(rate: string): bigint {
+  const s = rate.trim();
+  if (!/^\d{1,3}(\.\d{1,4})?$/.test(s)) throw new Error(`Not a valid rate: ${rate}`);
+  const [w, f = ''] = s.split('.');
+  return BigInt(w!) * 10000n + BigInt((f + '0000').slice(0, 4));
+}
+
+/** paisa x rate% rounded half up to the paisa, as Postgres round(x, 2) does for positive amounts. */
+export function percentOf(paisa: bigint, rate: string): bigint {
+  const num = paisa * rateUnits(rate);
+  const den = 1_000_000n; // 100 (percent) x 10^4 (rate units)
+  const neg = num < 0n;
+  const a = neg ? -num : num;
+  const q = (a + den / 2n) / den;
+  return neg ? -q : q;
+}

@@ -8,6 +8,7 @@ import { amountInput, fromP, toP } from '../lib/money';
 import { useSession } from '../lib/session';
 import { Empty, ErrorBox, Field, FormError, Loading, PageHead, Panel, Seg, useApi, useSubmitKey, useToast } from '../components/ui';
 import { MODE_LABEL } from './Purchases';
+import { NarrationInput } from '../components/narration';
 
 type Kind = 'payment' | 'receipt';
 type Mode = 'cash' | 'cheque' | 'online' | 'bg_adj' | 'dd' | 'cds' | 'cpr' | 'dcf' | 'dcf_adj';
@@ -225,7 +226,7 @@ function NewVoucher() {
             <Field label={kind === 'payment' ? 'Paid to' : 'Received from'}>
               <PartyPicker value={party} onChange={(p) => { setParty(p); setAlloc({}); }} kinds={kind === 'receipt' ? ['supplier', 'transporter', 'tenant', 'employee', 'other'] : undefined} placeholder="Company, transporter, tenant… (optional for expenses)" />
             </Field>
-            <Field label="Narration"><input className="input" value={narration} onChange={(e) => setNarration(e.target.value)} placeholder={kind === 'payment' ? 'e.g. Payment to FFC against CO 77120' : 'e.g. Shop rent for November'} /></Field>
+            <Field label="Narration"><NarrationInput value={narration} onChange={setNarration} placeholder={kind === 'payment' ? 'e.g. Payment to FFC against CO 77120' : 'e.g. Shop rent for November'} /></Field>
             <div className="field">
               <span>Proof (IBFT screenshot, deposit slip, bank advice)</span>
               <input type="file" accept="image/*,application/pdf" onChange={async (e) => {

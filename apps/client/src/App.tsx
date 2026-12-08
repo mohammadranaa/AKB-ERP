@@ -21,8 +21,11 @@ import { Customers, CustomerDetail } from './pages/Customers';
 import { Journals, JournalDetail, NewJournal, TrialBalance, AccountLedger } from './pages/Ledger';
 import { DayClose } from './pages/DayClose';
 import { Users, AuditLog, Masters } from './pages/Admin';
-import { BankCharges, Facilities, FacilityDetail, FinanceAlerts, FinanceOverview, Securities, SecurityDetail } from './pages/Finance';
-import { CompanyOrders, CompanyOrderDetail, DealerCodes, Companies, CompanyLedger } from './pages/Purchases';
+import { BankCharges, BgSlabs, Facilities, FacilityDetail, FinanceAlerts, FinanceOverview, Securities, SecurityDetail } from './pages/Finance';
+import { CompanyOrders, CompanyOrderDetail, DealerCodes, Companies, CompanyLedger, InvoicesToCheck } from './pages/Purchases';
+import { AuthorityLetters, AuthorityLetter } from './pages/Authority';
+import { ChequeBooks, ChequeBookDetail, FundTransfers, TaxRates, VoucherRemarks, YearClose } from './pages/Money';
+import { Report, ReportsHome } from './pages/Reports';
 import { Vouchers, NewVoucherPage, VoucherDetail, OpeningVoucher } from './pages/Vouchers';
 import { ChartOfAccounts } from './pages/ChartOfAccounts';
 import { SalesTeam, RepPerformance, EmployeeActivity, EmployeeActivityDetail } from './pages/Team';
@@ -59,19 +62,32 @@ function useNav(): { group: string; items: NavItem[] }[] {
       { to: '/dispatch', label: 'Dispatch queue', perms: ['dispatch.create'] },
       { to: '/stock', label: 'Branch stock', perms: ['stock.read'] },
       { to: '/stock/receipts', label: 'Goods receipts', perms: ['stock.receive'] },
-      { to: '/stock/transfers', label: 'Transfers', perms: ['stock.transfer'] }
+      { to: '/stock/transfers', label: 'Transfers', perms: ['stock.transfer'] },
+      { to: '/authority-letters', label: 'Authority letters', perms: ['authority.create', 'og.read'] }
     ] },
     { group: 'Purchases', items: [
       { to: '/purchases', label: 'Company orders', perms: ['purchase.read'] },
       { to: '/purchases/companies', label: 'Company ledgers', perms: ['purchase.read'] },
-      { to: '/purchases/dealer-codes', label: 'Dealer codes', perms: ['purchase.read'] }
+      { to: '/purchases/dealer-codes', label: 'Dealer codes', perms: ['purchase.read'] },
+      { to: '/purchases/invoice-checks', label: 'Invoice checking', perms: ['purchase.verify'] }
     ] },
     { group: 'Accounts', items: [
       { to: '/receipts', label: 'Customer receipts', perms: ['receipt.read'] },
       { to: '/receipts/new', label: 'New receipt', perms: ['receipt.create'] },
       { to: '/vouchers', label: 'Payment & receipt vouchers', perms: ['voucher.create', 'ledger.read'] },
       { to: '/vouchers/new', label: 'New payment', perms: ['voucher.create'] },
-      { to: '/days', label: 'Day close', perms: ['day.close'] }
+      { to: '/transfers', label: 'Transfers (TV)', perms: ['voucher.create', 'ledger.read'] },
+      { to: '/cheque-books', label: 'Cheque books', perms: ['voucher.create', 'ledger.read'] },
+      { to: '/voucher-remarks', label: 'Ready-made narrations', perms: ['voucher.create'] },
+      { to: '/tax-rates', label: 'Tax rates', perms: ['tax.manage', 'ledger.read'] },
+      { to: '/days', label: 'Day close', perms: ['day.close'] },
+      { to: '/year-close', label: 'Year-end closing', perms: ['year.close'] }
+    ] },
+    { group: 'Reports', items: [
+      { to: '/reports', label: 'All reports', perms: ['reports.read', 'purchase.read', 'finance.read'] },
+      { to: '/reports/aging', label: 'Aging and markup', perms: ['reports.read'] },
+      { to: '/reports/profit-loss', label: 'Profit and loss', perms: ['reports.read'] },
+      { to: '/reports/balance-sheet', label: 'Balance sheet', perms: ['reports.read'] }
     ] },
     { group: 'Ledger', items: [
       { to: '/ledger/journals', label: 'Journals', perms: ['ledger.read'] },
@@ -84,7 +100,8 @@ function useNav(): { group: string; items: NavItem[] }[] {
       { to: '/finance/alerts', label: 'Reminders', perms: ['finance.alerts', 'finance.read'] },
       { to: '/finance/facilities', label: 'Bank facilities', perms: ['finance.read'] },
       { to: '/finance/securities', label: 'BGs & securities', perms: ['finance.read'] },
-      { to: '/finance/charges', label: 'Bank charges', perms: ['finance.read'] }
+      { to: '/finance/charges', label: 'Bank charges', perms: ['finance.read'] },
+      { to: '/finance/bg-slabs', label: 'BG commission slabs', perms: ['finance.read'] }
     ] },
     { group: 'Administration', items: [
       { to: '/admin/users', label: 'Users', perms: ['users.manage'] },
@@ -314,6 +331,18 @@ export function App() {
           <Route path="/admin/users" element={<Guard perms={['users.manage']}><Users /></Guard>} />
           <Route path="/admin/masters" element={<Guard perms={['masters.write']}><Masters /></Guard>} />
           <Route path="/admin/audit" element={<Guard perms={['audit.read']}><AuditLog /></Guard>} />
+          <Route path="/purchases/invoice-checks" element={<Guard perms={['purchase.verify', 'purchase.read']}><InvoicesToCheck /></Guard>} />
+          <Route path="/authority-letters" element={<Guard perms={['authority.create', 'og.read', 'purchase.read']}><AuthorityLetters /></Guard>} />
+          <Route path="/authority-letters/:id" element={<Guard perms={['authority.create', 'og.read', 'purchase.read']}><AuthorityLetter /></Guard>} />
+          <Route path="/transfers" element={<Guard perms={['voucher.create', 'ledger.read']}><FundTransfers /></Guard>} />
+          <Route path="/cheque-books" element={<Guard perms={['voucher.create', 'ledger.read']}><ChequeBooks /></Guard>} />
+          <Route path="/cheque-books/:id" element={<Guard perms={['voucher.create', 'ledger.read']}><ChequeBookDetail /></Guard>} />
+          <Route path="/voucher-remarks" element={<Guard perms={['voucher.create', 'ledger.read']}><VoucherRemarks /></Guard>} />
+          <Route path="/tax-rates" element={<Guard perms={['tax.manage', 'ledger.read', 'reports.read']}><TaxRates /></Guard>} />
+          <Route path="/year-close" element={<Guard perms={['year.close', 'ledger.read']}><YearClose /></Guard>} />
+          <Route path="/reports" element={<Guard perms={['reports.read', 'purchase.read', 'finance.read']}><ReportsHome /></Guard>} />
+          <Route path="/reports/:key" element={<Guard perms={['reports.read', 'purchase.read', 'finance.read']}><Report /></Guard>} />
+          <Route path="/finance/bg-slabs" element={<Guard perms={['finance.read']}><BgSlabs /></Guard>} />
           <Route path="*" element={<div className="note">Page not found.</div>} />
         </Routes>
       </Shell>

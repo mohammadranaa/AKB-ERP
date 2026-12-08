@@ -26,7 +26,8 @@ export function CompanyOrders() {
   const nav = useNavigate();
   const [status, setStatus] = useState<'open' | 'closed' | 'cancelled' | 'all'>('open');
   const [supplierId, setSupplier] = useState('');
-  const list = useApi(() => api.get(`/api/purchases/orders${qs({ status: status === 'all' ? undefined : status, supplierId })}`), [status, supplierId]);
+  const [emptyCo, setEmptyCo] = useState(false);
+  const list = useApi(() => api.get(`/api/purchases/orders${qs({ status: status === 'all' ? undefined : status, supplierId, emptyCo: emptyCo ? 'true' : undefined })}`), [status, supplierId, emptyCo]);
   const pay = useApi(() => api.get('/api/purchases/payables'), []);
   const suppliers = useApi(() => api.get('/api/parties?kind=supplier'), []);
   const [add, setAdd] = useState(false);
@@ -48,7 +49,10 @@ export function CompanyOrders() {
           <option value="">All companies</option>
           {(suppliers.data ?? []).map((s: any) => <option key={s.id} value={s.id}>{s.name_en}</option>)}
         </select>
+        <label className="row small"><input type="checkbox" checked={emptyCo} onChange={(e) => setEmptyCo(e.target.checked)} /> No CO number yet</label>
         <span className="spacer" />
+        {can('purchase.verify') && <Link to="/purchases/invoice-checks" className="small">Invoice checking</Link>}
+        <Link to="/authority-letters" className="small">Authority letters</Link>
         <Link to="/purchases/companies" className="small">Company ledgers</Link>
         <Link to="/purchases/dealer-codes" className="small">Dealer codes</Link>
       </div>
@@ -259,7 +263,8 @@ function OrderForm({ order, onClose, onSaved }: { order?: any; onClose: () => vo
 
 export function CompanyOrderDetail() {
   const { id } = useParams();
-  const { can } = useSession();
+  const { can, me } = useSession();
+  const [checking, setChecking] = useState<any>(null);
   const nav = useNavigate();
   const toast = useToast();
   const o = useApi(() => api.get(`/api/purchases/orders/${id}`), [id]);
@@ -304,12 +309,23 @@ export function CompanyOrderDetail() {
         <Panel title="Company invoices (PV)" pad={false}>
           {!x.invoices.length ? <Empty>No invoices yet.</Empty> : (
             <table className="t">
-              <thead><tr><th>Invoice</th><th>Date</th><th className="num">Bags</th><th className="num">Amount</th><th>Due</th><th>Voucher</th></tr></thead>
+              <thead><tr><th>Invoice</th><th>Date</th><th>Truck · bilty</th><th className="num">Bags</th><th className="num">GST</th><th className="num">AIT</th><th className="num">Amount</th><th>Due</th><th>Voucher</th><th>Checked</th></tr></thead>
               <tbody>
                 {x.invoices.map((i: any) => (
                   <tr key={i.id} className={i.reversed ? 'muted' : ''}>
-                    <td>{i.invoice_no}</td><td>{d(i.invoice_date)}</td><td className="num">{bags(i.bags)}</td><td className="num">{rs(i.amount)}</td><td>{d(i.due_date)}</td>
+                    <td>{i.invoice_no}{i.gate_pass_no && <div className="small muted">GP {i.gate_pass_no}</div>}</td><td>{d(i.invoice_date)}</td>
+                    <td>{[i.truck_no, i.bilty_no].filter(Boolean).join(' · ') || '—'}</td>
+                    <td className="num">{bags(i.bags)}</td>
+                    <td className="num">{toP(i.gst ?? '0') ? rs(i.gst) : '—'}</td><td className="num">{toP(i.ait ?? '0') ? rs(i.ait) : '—'}</td>
+                    <td className="num">{rs(i.amount)}{i.gross && <div className="small muted">gross {rs(i.gross)}{toP(i.discount) ? ` − ${rs(i.discount, { bare: true })}` : ''}{toP(i.freight) ? ` + freight ${rs(i.freight, { bare: true })}` : ''}</div>}</td>
+                    <td>{d(i.due_date)}</td>
                     <td><Link to={`/ledger/journals/${i.journal_entry_id}`}>{i.entry_no}</Link>{i.reversed && <span className="chip chip-red" style={{ marginLeft: 6 }}>Reversed</span>}</td>
+                    <td>
+                      {i.check_result === 'ok' ? <span className="chip chip-green" title={`${i.checked_by_name}`}>✓ {i.checked_by_name}</span>
+                        : i.check_result === 'differs' ? <span className="chip chip-red" title={i.check_note}>Differs</span>
+                        : !i.reversed && can('purchase.verify') && i.created_by_name !== me?.fullName ? <button className="btn btn-sm" onClick={() => setChecking({ ...i, rate: x.rate, bg_charge_per_bag: x.bg_charge_per_bag, expected: fromP(BigInt(i.bags) * (toP(x.rate) + toP(x.bg_charge_per_bag))) })}>Check</button>
+                        : <span className="small muted">Not yet</span>}
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -352,6 +368,7 @@ export function CompanyOrderDetail() {
       </div>
       {ask === 'edit' && <OrderForm order={x} onClose={() => setAsk(null)} onSaved={() => void o.reload()} />}
       {ask === 'invoice' && <InvoiceForm order={x} onClose={() => setAsk(null)} onSaved={() => void o.reload()} />}
+      {checking && <CheckInvoiceDialog inv={checking} onClose={() => setChecking(null)} onSaved={() => void o.reload()} />}
       {ask === 'close' && (
         <Confirm title={`Close ${x.order_no}?`} confirmLabel="Close order"
           body={left > 0 ? `${bags(left)} bags were never invoiced. No more invoices can be recorded once it is closed; goods and payments already recorded stay.` : 'No more invoices can be recorded once it is closed.'}
@@ -377,35 +394,60 @@ function InvoiceForm({ order, onClose, onSaved }: { order: any; onClose: () => v
   const toast = useToast();
   const key = useSubmitKey();
   const left = order.bags - order.invoiced_bags;
-  const [f, setF] = useState({ invoiceNo: '', invoiceDate: me!.businessDate, bags: String(left), amount: '' });
+  const [f, setF] = useState({ invoiceNo: '', invoiceDate: me!.businessDate, bags: String(left), amount: '', truckNo: '', biltyNo: '', gatePassNo: '' });
+  const [detail, setDetail] = useState(false);
+  const [bd, setBd] = useState({ gross: '', discount: '', gst: '', ait: '', freight: '' });
   const [err, setErr] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
   const computed = useMemo(() => BigInt(Number(f.bags) || 0) * (toP(order.rate) + toP(order.bg_charge_per_bag)), [f.bags, order]);
-  const amount = f.amount ? toP(f.amount) : computed;
+  const net = toP(bd.gross || '0') - toP(bd.discount || '0') + toP(bd.gst || '0') + toP(bd.ait || '0') + toP(bd.freight || '0');
+  const amount = detail ? net : f.amount ? toP(f.amount) : computed;
   const due = dueDate(f.invoiceDate, order.credit_days);
+  const num = (k: keyof typeof bd, label: string, hint?: string) => (
+    <Field label={label} hint={hint}><input className="input num" value={bd[k]} onChange={(e) => setBd({ ...bd, [k]: amountInput(e.target.value) })} /></Field>
+  );
   return (
-    <Dialog title={`Company invoice on ${order.order_no}`} onClose={onClose}>
+    <Dialog title={`Company invoice on ${order.order_no}`} onClose={onClose} wide>
       <div className="form-grid">
         <Field label="Company's invoice number"><input className="input" autoFocus value={f.invoiceNo} onChange={(e) => setF({ ...f, invoiceNo: e.target.value })} /></Field>
         <Field label="Invoice date"><input type="date" className="input" value={f.invoiceDate} max={me!.businessDate} onChange={(e) => setF({ ...f, invoiceDate: e.target.value })} /></Field>
         <Field label="Bags" hint={`${bags(left)} left to invoice`}><input className="input num" value={f.bags} onChange={(e) => setF({ ...f, bags: e.target.value.replace(/\D/g, '') })} /></Field>
-        <Field label="Amount (Rs)" hint="Leave empty to use bags × (rate + BG charges)"><input className="input num" value={f.amount} placeholder={fromP(computed)} onChange={(e) => setF({ ...f, amount: amountInput(e.target.value) })} /></Field>
+        {!detail && <Field label="Amount (Rs)" hint="Leave empty to use bags × (rate + BG charges)"><input className="input num" value={f.amount} placeholder={fromP(computed)} onChange={(e) => setF({ ...f, amount: amountInput(e.target.value) })} /></Field>}
+        <Field label="Truck number"><input className="input" value={f.truckNo} onChange={(e) => setF({ ...f, truckNo: e.target.value.toUpperCase() })} /></Field>
+        <Field label="Bilty number"><input className="input" value={f.biltyNo} onChange={(e) => setF({ ...f, biltyNo: e.target.value })} /></Field>
+        <Field label="Company gate pass"><input className="input" value={f.gatePassNo} onChange={(e) => setF({ ...f, gatePassNo: e.target.value })} /></Field>
       </div>
+      <label className="row small" style={{ margin: '10px 0' }}>
+        <input type="checkbox" checked={detail} onChange={(e) => setDetail(e.target.checked)} />
+        Enter the figures printed on the invoice (gross, discount, GST, AIT, freight)
+      </label>
+      {detail && (
+        <div className="form-grid">
+          {num('gross', 'Gross amount (Rs)')}
+          {num('discount', 'Discount (Rs)')}
+          {num('gst', 'Sales tax / GST (Rs)', 'Booked to 1450, sales tax paid on purchases')}
+          {num('ait', 'Advance income tax (Rs)', 'Booked to 1460, AIT paid')}
+          {num('freight', 'Company freight (Rs)')}
+        </div>
+      )}
       <div className="totals">
-        <div><span>Posts as PV</span><strong>Dr Purchases · Cr {order.supplier_name}</strong></div>
-        <div><span>Amount</span><strong>{rs(fromP(amount), { keepZero: true })}</strong></div>
+        <div><span>Posts as PV</span><strong>Dr Purchases{detail && (toP(bd.gst || '0') > 0n || toP(bd.ait || '0') > 0n) ? ', GST, AIT' : ''} · Cr {order.supplier_name}</strong></div>
+        <div><span>Invoice total</span><strong>{rs(fromP(amount), { keepZero: true })}</strong></div>
         <div><span>Due date ({order.credit_days || 'no'} credit days)</span><strong>{d(due)}</strong></div>
       </div>
-      {f.amount && amount !== computed && <div className="note note-amber small">Differs from the order terms ({rs(fromP(computed))}) by {rs(fromP(amount - computed))}.</div>}
+      {amount > 0n && amount !== computed && <div className="note note-amber small">Differs from the order terms ({rs(fromP(computed))}) by {rs(fromP(amount - computed))}.</div>}
       <FormError error={err} />
       <div className="dialog-actions">
         <button className="btn" onClick={onClose}>Cancel</button>
-        <button className="btn btn-primary" disabled={busy || !f.invoiceNo.trim() || !(Number(f.bags) > 0) || Number(f.bags) > left || amount <= 0n} onClick={async () => {
+        <button className="btn btn-primary" disabled={busy || !f.invoiceNo.trim() || !(Number(f.bags) > 0) || Number(f.bags) > left || amount <= 0n || (detail && !bd.gross)} onClick={async () => {
           setBusy(true);
           setErr(null);
           try {
             const r = await api.post(`/api/purchases/orders/${order.id}/invoices`, {
-              invoiceNo: f.invoiceNo.trim(), invoiceDate: f.invoiceDate, bags: Number(f.bags), amount: f.amount ? fromP(amount) : undefined
+              invoiceNo: f.invoiceNo.trim(), invoiceDate: f.invoiceDate, bags: Number(f.bags),
+              amount: !detail && f.amount ? fromP(amount) : undefined,
+              truckNo: f.truckNo || null, biltyNo: f.biltyNo || null, gatePassNo: f.gatePassNo || null,
+              breakdown: detail ? { gross: bd.gross, discount: bd.discount || '0', gst: bd.gst || '0', ait: bd.ait || '0', freight: bd.freight || '0' } : null
             }, key.key());
             key.renew();
             toast(`${r.entryNo} posted · due ${d(r.dueDate)}`);
@@ -415,6 +457,93 @@ function InvoiceForm({ order, onClose, onSaved }: { order: any; onClose: () => v
         }}>Post invoice</button>
       </div>
     </Dialog>
+  );
+}
+
+/** A second person checks a company invoice against the order (EduSoft "purchase invoice verification"). */
+export function CheckInvoiceDialog({ inv, onClose, onSaved }: { inv: any; onClose: () => void; onSaved: () => void }) {
+  const toast = useToast();
+  const key = useSubmitKey();
+  const [result, setResult] = useState<'ok' | 'differs'>('ok');
+  const [rateFound, setRate] = useState('');
+  const [note, setNote] = useState('');
+  const [err, setErr] = useState<unknown>(null);
+  const [busy, setBusy] = useState(false);
+  return (
+    <Dialog title={`Check invoice ${inv.invoice_no}`} onClose={onClose}>
+      <p className="small muted">Compare the company's invoice with the order: bags, rate, BG charges, taxes and freight. If it is wrong, mark it and say what differs; accounts then reverses the PV and enters it again.</p>
+      <div className="totals">
+        <div><span>Bags</span><strong>{bags(inv.bags)}</strong></div>
+        {inv.rate && <div><span>Order rate + BG charges</span><strong>{rs(fromP(toP(inv.rate) + toP(inv.bg_charge_per_bag ?? '0')), { keepZero: true })} per bag</strong></div>}
+        {inv.expected && <div><span>Expected from the order</span><strong>{rs(inv.expected, { keepZero: true })}</strong></div>}
+        <div><span>Invoice total</span><strong>{rs(inv.amount, { keepZero: true })}</strong></div>
+      </div>
+      <Seg value={result} options={[['ok', 'Matches the order'], ['differs', 'Differs']]} onChange={setResult} />
+      {result === 'differs' && (
+        <div className="form-grid" style={{ marginTop: 10 }}>
+          <Field label="Rate on the invoice (per bag)"><input className="input num" value={rateFound} onChange={(e) => setRate(amountInput(e.target.value))} /></Field>
+          <Field label="What differs"><input className="input" value={note} onChange={(e) => setNote(e.target.value)} /></Field>
+        </div>
+      )}
+      <FormError error={err} />
+      <div className="dialog-actions">
+        <button className="btn" onClick={onClose}>Cancel</button>
+        <button className="btn btn-primary" disabled={busy || (result === 'differs' && note.trim().length < 3)} onClick={async () => {
+          setBusy(true);
+          setErr(null);
+          try {
+            await api.post(`/api/purchases/invoices/${inv.id}/check`, { result, rateFound: rateFound || null, note: note || null }, key.key());
+            key.renew();
+            toast(result === 'ok' ? `${inv.invoice_no} checked` : `${inv.invoice_no} marked as differing`);
+            onSaved();
+            onClose();
+          } catch (e) { setErr(e); } finally { setBusy(false); }
+        }}>Save check</button>
+      </div>
+    </Dialog>
+  );
+}
+
+/** Company invoices waiting for the second-person check. */
+export function InvoicesToCheck() {
+  const { me, can } = useSession();
+  const list = useApi(() => api.get('/api/purchases/invoices/to-check'), []);
+  const [checking, setChecking] = useState<any>(null);
+  return (
+    <>
+      <PageHead kicker="Purchases" title="Invoice checking" sub="Each company invoice is checked against its order by someone other than the person who entered it." />
+      <Panel pad={false}>
+        {list.loading && !list.data ? <Loading /> : list.error ? <ErrorBox error={list.error} onRetry={list.reload} /> : !list.data.length ? <Empty>Every invoice has been checked.</Empty> : (
+          <div className="table-wrap">
+            <table className="t">
+              <thead><tr><th>Invoice</th><th>Date</th><th>Company</th><th>Order</th><th>Product</th><th className="num">Bags</th><th className="num">Expected</th><th className="num">Invoice</th><th>Entered by</th><th></th></tr></thead>
+              <tbody>
+                {list.data.map((i: any) => {
+                  const diff = toP(i.amount) - toP(i.expected);
+                  return (
+                    <tr key={i.id}>
+                      <td>{i.invoice_no}<div className="small muted">{i.entry_no}</div></td>
+                      <td>{d(i.invoice_date)}</td><td>{i.supplier_name}</td>
+                      <td><Link to={`/purchases/orders/${i.company_order_id}`}>{i.order_no}</Link>{i.company_order_no && <div className="small muted">CO {i.company_order_no}</div>}</td>
+                      <td>{i.product_name}</td><td className="num">{bags(i.bags)}</td>
+                      <td className="num">{rs(i.expected)}</td>
+                      <td className="num">{rs(i.amount)}{diff !== 0n && <div className={`small ${diff > 0n ? 'red' : ''}`}>{diff > 0n ? '+' : ''}{rs(fromP(diff))}</div>}</td>
+                      <td>{i.created_by_name}</td>
+                      <td>
+                        {i.check_result === 'differs' ? <span className="chip chip-red" title={i.check_note}>Differs: {i.check_note}</span>
+                          : can('purchase.verify') && i.created_by !== me!.id ? <button className="btn btn-sm" onClick={() => setChecking(i)}>Check</button>
+                          : <span className="small muted">Waiting</span>}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Panel>
+      {checking && <CheckInvoiceDialog inv={checking} onClose={() => setChecking(null)} onSaved={() => void list.reload()} />}
+    </>
   );
 }
 

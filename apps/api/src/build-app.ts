@@ -13,7 +13,7 @@ import { ledgerRoutes } from './routes/ledger.js';
 import { stockRoutes } from './routes/stock.js';
 import { salesRoutes } from './routes/sales.js';
 import { purchaseRoutes } from './routes/purchases.js';
-import { voucherRoutes } from './routes/vouchers.js';
+import { moneyRoutes, voucherRoutes } from './routes/vouchers.js';
 import { performanceRoutes } from './routes/performance.js';
 import { financeRoutes } from './routes/finance.js';
 import { receiptRoutes } from './routes/receipts.js';
@@ -22,6 +22,10 @@ import { dashboardRoutes } from './routes/dashboard.js';
 import { adminRoutes } from './routes/admin.js';
 import { approvalRoutes } from './routes/approvals.js';
 import { trialRoutes } from './routes/trial.js';
+import { taxRoutes } from './routes/taxes.js';
+import { authorityRoutes } from './routes/authority.js';
+import { reportRoutes } from './routes/reports.js';
+
 
 export interface AppDeps {
   config: Config;
@@ -145,6 +149,10 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   await app.register(salesRoutes, { prefix: '/api' });
   await app.register(receiptRoutes, { prefix: '/api' });
   await app.register(voucherRoutes, { prefix: '/api' });
+  await app.register(moneyRoutes, { prefix: '/api' });
+  await app.register(taxRoutes, { prefix: '/api' });
+  await app.register(authorityRoutes, { prefix: '/api' });
+  await app.register(reportRoutes, { prefix: '/api/reports' });
   await app.register(purchaseRoutes, { prefix: '/api/purchases' });
   await app.register(performanceRoutes, { prefix: '/api/performance' });
   await app.register(financeRoutes, { prefix: '/api/finance' });

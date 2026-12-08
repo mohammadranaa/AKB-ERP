@@ -12,4 +12,3 @@ export function useInfo(): Info | null {
   return info;
 }
 
-export const TRIAL_TEXT = "Trial system with practice data. Don't enter real customers, amounts or bank details.";

@@ -232,8 +232,10 @@ export async function salesRoutes(app: FastifyInstance) {
                 t.name_en as transporter_name, u.full_name as created_by_name, d.created_at,
                 d.goods_value + d.freight_value - d.discount_value + d.tax_value as amount, d.tax_value,
                 (select count(*) from dispatch_photos ph where ph.dispatch_id = d.id)::int as photos,
-                (select sum(bags) from dispatch_lines dl where dl.dispatch_id = d.id)::bigint as bags
+                (select sum(bags) from dispatch_lines dl where dl.dispatch_id = d.id)::bigint as bags,
+                si.id as invoice_id, si.invoice_no
            from dispatches d left join parties t on t.id = d.transporter_id join users u on u.id = d.created_by
+           left join sale_invoices si on si.dispatch_id = d.id
           where d.og_id = $1 order by d.business_date, d.id`,
         [id]
       );
@@ -637,7 +639,11 @@ export async function salesRoutes(app: FastifyInstance) {
         dispatchNo, bags: bagsNow, truck: b.truckNo, driver: b.driverName, gatePass, entryNo: entry.entryNo,
         delivery, freightSettlement: b.freightSettlement, photos: photos.length
       });
-      return { id: d.id, dispatchNo, gatePassNo: gatePass, entryNo: entry.entryNo, amount: fromPaisa(goods + customerFreight + taxTotal), tax: fromPaisa(taxTotal) };
+      const inv = await one<{ id: string; invoice_no: string }>(c, 'select id, invoice_no from sale_invoices where dispatch_id = $1', [d.id]);
+      return {
+        id: d.id, dispatchNo, gatePassNo: gatePass, entryNo: entry.entryNo, amount: fromPaisa(goods + customerFreight + taxTotal), tax: fromPaisa(taxTotal),
+        invoiceId: inv.id, invoiceNo: inv.invoice_no
+      };
     });
   });
 
@@ -780,7 +786,9 @@ export async function salesRoutes(app: FastifyInstance) {
       const d = await maybeOne(
         c,
         `select d.*, o.og_no, p.name_en as customer_name, p.name_ur as customer_name_ur, p.city as customer_city,
-                b.code as branch_code, b.name_en as branch_name, t.name_en as transporter_name, u.full_name as created_by_name
+                b.code as branch_code, b.name_en as branch_name, t.name_en as transporter_name, u.full_name as created_by_name,
+                (select si.id from sale_invoices si where si.dispatch_id = d.id) as invoice_id,
+                (select si.invoice_no from sale_invoices si where si.dispatch_id = d.id) as invoice_no
            from dispatches d join ogs o on o.id = d.og_id join parties p on p.id = o.customer_id
            left join branches b on b.id = d.branch_id left join parties t on t.id = d.transporter_id join users u on u.id = d.created_by
           where d.id = $1`,
@@ -794,6 +802,98 @@ export async function salesRoutes(app: FastifyInstance) {
       );
       const photos = await many(c, 'select id, mime, size, created_at from dispatch_photos where dispatch_id = $1 order by id', [id]);
       return { ...maskOg(d, can(req.user, 'money.read')), lines, photos };
+    });
+  });
+
+  // ---------------- Sale invoices (EduSoft "Sale Invoice"): one per dispatch ----------------
+  const INVOICE_SQL = `
+    select si.id, si.invoice_no, si.invoice_date, d.id as dispatch_id, d.dispatch_no, d.gate_pass_no, d.bilty_no, d.truck_no,
+           d.vehicle_details, d.driver_name, d.driver_phone, d.delivery, d.freight_settlement, d.freight_per_bag,
+           d.goods_value, d.freight_value, d.discount_value, d.tax_value,
+           d.goods_value + d.freight_value - d.discount_value + d.tax_value as net,
+           (select sum(bags) from dispatch_lines dl where dl.dispatch_id = d.id)::bigint as bags,
+           (select round(sum(dl.bags * p.bag_kg) / 1000, 3) from dispatch_lines dl join products p on p.id = dl.product_id where dl.dispatch_id = d.id) as tons,
+           (select string_agg(distinct p.name_en, ', ') from dispatch_lines dl join products p on p.id = dl.product_id where dl.dispatch_id = d.id) as products,
+           (select string_agg(distinct p.manufacturer, ', ') from dispatch_lines dl join products p on p.id = dl.product_id where dl.dispatch_id = d.id) as suppliers,
+           o.id as og_id, o.og_no, o.manual_invoice_no, o.terms, o.credit_days, o.due_date, o.business_date as og_date,
+           cu.id as customer_id, cu.code as customer_code, cu.name_en as customer_name, cu.name_ur as customer_name_ur, cu.city as customer_city,
+           cu.phone as customer_phone, cu.tax_no as customer_ntn, cu.filer as customer_filer,
+           b.code as branch_code, b.name_en as branch_name, b.kind as source_kind,
+           t.name_en as transporter_name, rep.full_name as rep_name, e.entry_no, e.reversed_by is not null as reversed,
+           f.code as firm_code, f.name as firm_name, f.legal_name as firm_legal_name, f.address as firm_address, f.phone as firm_phone,
+           f.ntn as firm_ntn, f.strn as firm_strn, u.full_name as created_by_name, d.created_at,
+           (select string_agg(distinct coalesce(co.company_order_no, co.order_no), ', ')
+              from authority_letters al join company_orders co on co.id = al.company_order_id
+             where al.og_id = o.id and al.status <> 'cancelled') as company_order_nos
+      from sale_invoices si
+      join dispatches d on d.id = si.dispatch_id
+      join ogs o on o.id = d.og_id
+      join parties cu on cu.id = o.customer_id
+      left join branches b on b.id = d.branch_id
+      left join parties t on t.id = d.transporter_id
+      left join users rep on rep.id = o.rep_user_id
+      left join journal_entries e on e.id = d.journal_entry_id
+      left join firms f on f.id = e.firm_id
+      join users u on u.id = d.created_by`;
+
+  const canInvoices = requirePerm('og.read', 'og.read.own', 'dispatch.create');
+  const needMoney = (req: { user?: Parameters<typeof can>[0] }) => {
+    if (!can(req.user, 'money.read')) throw forbidden('Sale invoices show amounts, which your role cannot see. The gate pass has the bags and vehicle.');
+  };
+
+  app.get('/sale-invoices', { preHandler: canInvoices }, async (req) => {
+    needMoney(req);
+    const q = z
+      .object({
+        from: DateStr.optional(),
+        to: DateStr.optional(),
+        customerId: z.coerce.number().int().optional(),
+        /** Invoice, OG, manual invoice, gate pass, bilty or truck number, or the customer's name. */
+        q: z.string().trim().max(60).optional()
+      })
+      .parse(req.query);
+    return app.read(req, async (c) => {
+      const rows = await many<{ goods_value: string; tax_value: string; freight_value: string; net: string; bags: string }>(
+        c,
+        `${INVOICE_SQL}
+          where ($1::date is null or si.invoice_date >= $1) and ($2::date is null or si.invoice_date <= $2)
+            and ($3::int is null or o.customer_id = $3)
+            and ($4::text is null or concat_ws(' ', si.invoice_no, o.og_no, o.manual_invoice_no, d.gate_pass_no, d.bilty_no, d.truck_no, cu.name_en, cu.code)
+                 ilike '%' || $4 || '%')
+          order by si.invoice_date desc, si.id desc limit 1000`,
+        [q.from ?? null, q.to ?? null, q.customerId ?? null, q.q || null]
+      );
+      const sum = (k: 'goods_value' | 'tax_value' | 'freight_value' | 'net') => fromPaisa(rows.reduce((t, r) => t + toPaisa(r[k]), 0n));
+      return {
+        rows,
+        totals: { bags: rows.reduce((t, r) => t + Number(r.bags), 0), goods: sum('goods_value'), tax: sum('tax_value'), freight: sum('freight_value'), net: sum('net') }
+      };
+    });
+  });
+
+  app.get('/sale-invoices/:id', { preHandler: canInvoices }, async (req) => {
+    needMoney(req);
+    const { id } = z.object({ id: z.coerce.number().int() }).parse(req.params);
+    return app.read(req, async (c) => {
+      const inv = await maybeOne<{ dispatch_id: string; og_id: string }>(c, `${INVOICE_SQL} where si.id = $1`, [id]);
+      if (!inv) throw notFound('Sale invoice');
+      const lines = await many(
+        c,
+        `select dl.bags, p.code, p.name_en, p.name_ur, p.manufacturer, p.bag_kg, round(dl.bags * p.bag_kg / 1000, 3) as tons,
+                ol.rate, dl.bags * ol.rate as amount
+           from dispatch_lines dl join og_lines ol on ol.id = dl.og_line_id join products p on p.id = dl.product_id
+          where dl.dispatch_id = $1 order by ol.line_no, dl.id`,
+        [inv.dispatch_id]
+      );
+      const taxes = await many(
+        c,
+        `select t.tax_code, r.name, t.rate, t.base, t.amount from dispatch_taxes t join tax_rates r on r.code = t.tax_code
+          where t.dispatch_id = $1 order by t.tax_code`,
+        [inv.dispatch_id]
+      );
+      // Where the customer's account stands with this OG: its value, what has been paid against it, what is left.
+      const og = await one(c, 'select total_value, paid, outstanding, payment from og_status where og_id = $1', [inv.og_id]);
+      return { ...inv, lines, taxes, og };
     });
   });
 }

@@ -4,6 +4,7 @@ import { api } from '../lib/api';
 import { bags, d, dt, rs, tons } from '../lib/format';
 import { compressPhoto, type PhotoUpload } from '../lib/photo';
 import { AddPracticeOgs } from '../components/practice';
+import { useSession } from '../lib/session';
 import { Dialog, Empty, ErrorBox, Field, FormError, Loading, PageHead, Panel, PaymentPill, useApi, useSubmitKey, useToast } from '../components/ui';
 
 export function DispatchQueue() {
@@ -67,6 +68,7 @@ export const SETTLEMENT_LABEL: Record<string, string> = {
 };
 
 export function DispatchForm({ og, onClose, onDone }: { og: any; onClose: () => void; onDone: () => void | Promise<void> }) {
+  const { can } = useSession();
   const toast = useToast();
   const key = useSubmitKey();
   const transporters = useApi(() => api.get('/api/parties?kind=transporter&active=true'), []);
@@ -124,9 +126,10 @@ export function DispatchForm({ og, onClose, onDone }: { og: any; onClose: () => 
   if (done) {
     return (
       <Dialog title={`Dispatched · ${done.dispatchNo}`} onClose={onClose}>
-        <div className="note note-green">{bags(total)} bags on vehicle {truckNo}. Gate pass {done.gatePassNo}.{done.entryNo && ` Ledger entry ${done.entryNo}.`}</div>
+        <div className="note note-green">{bags(total)} bags on vehicle {truckNo}. Gate pass {done.gatePassNo}.{done.invoiceNo && ` Sale invoice ${done.invoiceNo}.`}{done.entryNo && ` Ledger entry ${done.entryNo}.`}</div>
         <div className="dialog-actions">
           <button className="btn" onClick={onClose}>Close</button>
+          {can('money.read') && done.invoiceId && <Link className="btn" to={`/sale-invoices/${done.invoiceId}`}>Sale invoice {done.invoiceNo}</Link>}
           <Link className="btn btn-primary" to={`/dispatch/${done.id}/gate-pass`}>Print gate pass</Link>
         </div>
       </Dialog>
@@ -241,6 +244,7 @@ export function DispatchForm({ og, onClose, onDone }: { og: any; onClose: () => 
 
 export function GatePass() {
   const { id } = useParams();
+  const { can } = useSession();
   const { data: x, error, loading } = useApi(() => api.get(`/api/dispatches/${id}`), [id]);
   if (loading) return <Loading />;
   if (error) return <ErrorBox error={error} />;
@@ -250,6 +254,7 @@ export function GatePass() {
       <div className="row no-print" style={{ marginBottom: 12 }}>
         <Link to={`/ogs/${x.og_id}`}>Back to {x.og_no}</Link>
         <span className="spacer" />
+        {can('money.read') && x.invoice_id && <Link className="btn" to={`/sale-invoices/${x.invoice_id}`}>Sale invoice {x.invoice_no}</Link>}
         <button className="btn btn-primary" onClick={() => window.print()}>Print</button>
       </div>
       <div className="panel" style={{ padding: 24 }}>

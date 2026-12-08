@@ -402,3 +402,41 @@ describe('practice OGs (trial system)', () => {
     }
   });
 });
+
+describe('sale invoices', () => {
+  it('every dispatch gets an SI invoice with its goods, freight and taxes', async () => {
+    const og = await sales2('POST', '/api/ogs', {
+      customerId: I.parties.C006, branchId: I.branches.MUL, terms: 'credit', creditDays: 30, manualInvoiceNo: 'MAN-501',
+      lines: [{ productId: I.products['SONA-U'], bags: 20, rate: '4500' }]
+    });
+    const [line] = await ownerQuery('select id from og_lines where og_id = $1', [og.body.id]);
+    const [tr] = await ownerQuery("select id from parties where code = 'T001'");
+    const disp = await dist('POST', `/api/ogs/${og.body.id}/dispatches`, {
+      truckNo: 'INV-1', vehicleDetails: 'Hino', driverName: 'Akram', driverPhone: '0300-1112223', biltyNo: 'BL-9',
+      freightSettlement: 'none', photos: [{ mime: 'image/jpeg', data: PHOTO }], lines: [{ ogLineId: Number(line.id), bags: 20 }]
+    });
+    expect(disp.status).toBe(200);
+    expect(disp.body.invoiceNo).toMatch(/^SI-\d{4}-\d{5}$/);
+    void tr;
+    // Distribution prints the gate pass but does not see amounts.
+    expect((await dist('GET', `/api/sale-invoices/${disp.body.invoiceId}`)).status).toBe(403);
+    const inv = await accounts('GET', `/api/sale-invoices/${disp.body.invoiceId}`);
+    expect(inv.status).toBe(200);
+    expect(inv.body.invoice_no).toBe(disp.body.invoiceNo);
+    expect(inv.body.manual_invoice_no).toBe('MAN-501');
+    expect(inv.body.bilty_no).toBe('BL-9');
+    expect(inv.body.net).toBe('90000.00');
+    expect(inv.body.lines[0].amount).toBe('90000.00');
+    expect(inv.body.og.outstanding).toBe('90000.00');
+    const list = await accounts('GET', `/api/sale-invoices?q=MAN-501`);
+    expect(list.body.rows.map((r: any) => r.invoice_no)).toEqual([disp.body.invoiceNo]);
+    // A sales rep sees the invoices of their own customers only.
+    expect((await sales2('GET', `/api/sale-invoices/${disp.body.invoiceId}`)).status).toBe(200);
+    const sales1 = as(t.app, await login(t.app, 'sales1'));
+    expect((await sales1('GET', `/api/sale-invoices/${disp.body.invoiceId}`)).status).toBe(404);
+    // The invoice cannot be changed or removed.
+    await expect(ownerQuery('delete from sale_invoices where id = $1', [disp.body.invoiceId])).rejects.toThrow();
+    const [dup] = await ownerQuery('select count(*)::int as n from dispatches d where not exists (select 1 from sale_invoices s where s.dispatch_id = d.id)');
+    expect(dup.n).toBe(0);
+  });
+});

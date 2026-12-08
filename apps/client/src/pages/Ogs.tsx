@@ -234,6 +234,7 @@ export function OgDetail() {
                       <td className="num">{bags(x.bags)}</td>{money && <td className="num">{rs(x.amount)}</td>}
                       <td style={{ whiteSpace: 'nowrap' }}>
                         <Link to={`/dispatch/${x.id}/gate-pass`}>Gate pass</Link>
+                        {money && x.invoice_id && <> · <Link to={`/sale-invoices/${x.invoice_id}`}>Invoice {x.invoice_no}</Link></>}
                         {x.photos > 0 && <> · <button className="btn btn-ghost btn-sm" onClick={() => setPhotosOf(x)}>Photos ({x.photos})</button></>}
                       </td>
                     </tr>

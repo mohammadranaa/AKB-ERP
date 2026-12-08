@@ -26,6 +26,7 @@ import { CompanyOrders, CompanyOrderDetail, DealerCodes, Companies, CompanyLedge
 import { AuthorityLetters, AuthorityLetter } from './pages/Authority';
 import { ChequeBooks, ChequeBookDetail, FundTransfers, TaxRates, VoucherRemarks, YearClose } from './pages/Money';
 import { Report, ReportsHome } from './pages/Reports';
+import { SaleInvoice, SaleInvoices } from './pages/SaleInvoices';
 import { Vouchers, NewVoucherPage, VoucherDetail, OpeningVoucher } from './pages/Vouchers';
 import { ChartOfAccounts } from './pages/ChartOfAccounts';
 import { SalesTeam, RepPerformance, EmployeeActivity, EmployeeActivityDetail } from './pages/Team';
@@ -52,6 +53,7 @@ function useNav(): { group: string; items: NavItem[] }[] {
     { group: 'Sales', items: [
       { to: '/ogs', label: can('og.read') ? 'OGs' : 'My OGs', perms: ['og.read', 'og.read.own'] },
       { to: '/ogs/new', label: 'New OG', perms: ['og.create'] },
+      ...(can('money.read') ? [{ to: '/sale-invoices', label: 'Sale invoices', perms: ['og.read', 'og.read.own'] }] : []),
       { to: '/customers', label: can('og.read') ? 'Customers' : 'My customers', perms: ['money.read'] }
     ] },
     { group: 'Team', items: [
@@ -342,6 +344,8 @@ export function App() {
           <Route path="/year-close" element={<Guard perms={['year.close', 'ledger.read']}><YearClose /></Guard>} />
           <Route path="/reports" element={<Guard perms={['reports.read', 'purchase.read', 'finance.read']}><ReportsHome /></Guard>} />
           <Route path="/reports/:key" element={<Guard perms={['reports.read', 'purchase.read', 'finance.read']}><Report /></Guard>} />
+          <Route path="/sale-invoices" element={<Guard perms={['og.read', 'og.read.own']}><SaleInvoices /></Guard>} />
+          <Route path="/sale-invoices/:id" element={<Guard perms={['og.read', 'og.read.own', 'dispatch.create']}><SaleInvoice /></Guard>} />
           <Route path="/finance/bg-slabs" element={<Guard perms={['finance.read']}><BgSlabs /></Guard>} />
           <Route path="*" element={<div className="note">Page not found.</div>} />
         </Routes>

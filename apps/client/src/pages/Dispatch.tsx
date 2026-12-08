@@ -8,6 +8,7 @@ import { useSession } from '../lib/session';
 import { Dialog, Empty, ErrorBox, Field, FormError, Loading, PageHead, Panel, PaymentPill, useApi, useSubmitKey, useToast } from '../components/ui';
 
 export function DispatchQueue() {
+  const { can } = useSession();
   const { data, error, loading, reload } = useApi(() => api.get('/api/dispatch-queue'), []);
   const [og, setOg] = useState<any>(null);
   const open = async (id: string) => setOg(await api.get(`/api/ogs/${id}`));
@@ -34,7 +35,7 @@ export function DispatchQueue() {
                     <td className="small">{o.products}</td>
                     <td className="num">{bags(Number(o.bags) - Number(o.dispatched_bags))}<div className="small muted">{tons(Number(o.bags) - Number(o.dispatched_bags))}</div></td>
                     <td><PaymentPill s={o.payment} />{o.held && <div className="small" style={{ color: 'var(--amber-tx)' }}>Held: cash before delivery</div>}</td>
-                    <td><button className="btn btn-sm btn-primary" disabled={o.held} onClick={() => open(o.id)}>Dispatch</button></td>
+                    <td>{can('dispatch.create') && <button className="btn btn-sm btn-primary" disabled={o.held} onClick={() => open(o.id)}>Dispatch</button>}</td>
                   </tr>
                 ))}
               </tbody>

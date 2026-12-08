@@ -36,7 +36,7 @@ interface NavItem { to: string; label: string; perms: string[]; badge?: number }
 function useNav(): { group: string; items: NavItem[] }[] {
   const { can } = useSession();
   const [pending, setPending] = useState(0);
-  const canApprove = can('og.approve', 'journal.approve', 'reversal.approve', 'stock.adjust.approve');
+  const canApprove = can('og.approve', 'journal.approve', 'reversal.approve', 'stock.adjust.approve', 'audit.read');
   const loc = useLocation();
   useEffect(() => {
     if (!canApprove) return;
@@ -48,7 +48,7 @@ function useNav(): { group: string; items: NavItem[] }[] {
   const groups: { group: string; items: NavItem[] }[] = [
     { group: 'Overview', items: [
       { to: '/dashboard', label: 'Dashboard', perms: ['dashboard.read'] },
-      { to: '/approvals', label: 'Approvals', perms: ['og.approve', 'journal.approve', 'reversal.approve', 'stock.adjust.approve'], badge: pending }
+      { to: '/approvals', label: 'Approvals', perms: ['og.approve', 'journal.approve', 'reversal.approve', 'stock.adjust.approve', 'audit.read'], badge: pending }
     ] },
     { group: 'Sales', items: [
       { to: '/ogs', label: can('og.read') ? 'OGs' : 'My OGs', perms: ['og.read', 'og.read.own'] },
@@ -61,17 +61,17 @@ function useNav(): { group: string; items: NavItem[] }[] {
       { to: '/team/activity', label: 'Employee activity', perms: ['team.read'] }
     ] },
     { group: 'Distribution', items: [
-      { to: '/dispatch', label: 'Dispatch queue', perms: ['dispatch.create'] },
+      { to: '/dispatch', label: 'Dispatch queue', perms: ['dispatch.create', 'og.read'] },
       { to: '/stock', label: 'Branch stock', perms: ['stock.read'] },
-      { to: '/stock/receipts', label: 'Goods receipts', perms: ['stock.receive'] },
-      { to: '/stock/transfers', label: 'Transfers', perms: ['stock.transfer'] },
+      { to: '/stock/receipts', label: 'Goods receipts', perms: ['stock.receive', 'stock.read'] },
+      { to: '/stock/transfers', label: 'Transfers', perms: ['stock.transfer', 'stock.read'] },
       { to: '/authority-letters', label: 'Authority letters', perms: ['authority.create', 'og.read'] }
     ] },
     { group: 'Purchases', items: [
       { to: '/purchases', label: 'Company orders', perms: ['purchase.read'] },
       { to: '/purchases/companies', label: 'Company ledgers', perms: ['purchase.read'] },
       { to: '/purchases/dealer-codes', label: 'Dealer codes', perms: ['purchase.read'] },
-      { to: '/purchases/invoice-checks', label: 'Invoice checking', perms: ['purchase.verify'] }
+      { to: '/purchases/invoice-checks', label: 'Invoice checking', perms: ['purchase.verify', 'purchase.read'] }
     ] },
     { group: 'Accounts', items: [
       { to: '/receipts', label: 'Customer receipts', perms: ['receipt.read'] },
@@ -80,10 +80,10 @@ function useNav(): { group: string; items: NavItem[] }[] {
       { to: '/vouchers/new', label: 'New payment', perms: ['voucher.create'] },
       { to: '/transfers', label: 'Transfers (TV)', perms: ['voucher.create', 'ledger.read'] },
       { to: '/cheque-books', label: 'Cheque books', perms: ['voucher.create', 'ledger.read'] },
-      { to: '/voucher-remarks', label: 'Ready-made narrations', perms: ['voucher.create'] },
+      { to: '/voucher-remarks', label: 'Ready-made narrations', perms: ['voucher.create', 'ledger.read'] },
       { to: '/tax-rates', label: 'Tax rates', perms: ['tax.manage', 'ledger.read'] },
-      { to: '/days', label: 'Day close', perms: ['day.close'] },
-      { to: '/year-close', label: 'Year-end closing', perms: ['year.close'] }
+      { to: '/days', label: 'Day close', perms: ['day.close', 'ledger.read'] },
+      { to: '/year-close', label: 'Year-end closing', perms: ['year.close', 'ledger.read'] }
     ] },
     { group: 'Reports', items: [
       { to: '/reports', label: 'All reports', perms: ['reports.read', 'purchase.read', 'finance.read'] },
@@ -294,7 +294,7 @@ export function App() {
           <Route path="/ogs" element={<Guard perms={['og.read', 'og.read.own']}><OgList /></Guard>} />
           <Route path="/ogs/new" element={<Guard perms={['og.create']}><NewOg /></Guard>} />
           <Route path="/ogs/:id" element={<Guard perms={['og.read', 'og.read.own']}><OgDetail /></Guard>} />
-          <Route path="/dispatch" element={<Guard perms={['dispatch.create']}><DispatchQueue /></Guard>} />
+          <Route path="/dispatch" element={<Guard perms={['dispatch.create', 'og.read']}><DispatchQueue /></Guard>} />
           <Route path="/dispatch/:id/gate-pass" element={<GatePass />} />
           <Route path="/stock" element={<Guard perms={['stock.read']}><Stock /></Guard>} />
           <Route path="/stock/receipts" element={<Guard perms={['stock.read']}><GoodsReceipts /></Guard>} />

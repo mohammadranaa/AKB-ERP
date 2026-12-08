@@ -8,7 +8,7 @@ import { Confirm, Empty, ErrorBox, Loading, PageHead, Panel, useApi, useToast } 
 type Decide = { title: string; body: string; url: string; approve: boolean; commentKey: 'comment' | 'note' };
 
 export function Approvals() {
-  const { me } = useSession();
+  const { me, can } = useSession();
   const toast = useToast();
   const { data, error, loading, reload } = useApi(() => api.get('/api/approvals'), []);
   const [decide, setDecide] = useState<Decide | null>(null);
@@ -17,8 +17,13 @@ export function Approvals() {
   const a = data!;
   const total = a.ogs.length + a.journals.length + a.reversals.length + a.adjustments.length;
 
+  // Accounts and admin can see the queue; only those allowed to decide get the buttons.
+  const permFor = (url: string) =>
+    url.includes('/ogs/') ? 'og.approve' : url.includes('/journals/') ? 'journal.approve' : url.includes('/reversals/') ? 'reversal.approve' : 'stock.adjust.approve';
   const actions = (url: string, what: string, own: boolean, commentKey: 'comment' | 'note' = 'comment') =>
-    own ? (
+    !can(permFor(url)) ? (
+      <span className="small muted">View only</span>
+    ) : own ? (
       <span className="small muted">You raised this; someone else must decide</span>
     ) : (
       <div className="row">

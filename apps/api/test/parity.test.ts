@@ -440,3 +440,25 @@ describe('sale invoices', () => {
     expect(dup.n).toBe(0);
   });
 });
+
+describe('accounts and admin see everything', () => {
+  it('can open every screen and report, but can only change what their role allows', async () => {
+    const admin = as(t.app, await login(t.app, 'admin'));
+    const screens = [
+      '/api/dashboard', '/api/ogs', '/api/dispatch-queue', '/api/sale-invoices', '/api/receipts', '/api/vouchers', '/api/transfers',
+      '/api/cheque-books', '/api/ledger/journals', '/api/ledger/trial-balance', '/api/stock/matrix', '/api/purchases/orders',
+      '/api/purchases/companies', '/api/purchases/invoices/to-check', '/api/finance/overview', '/api/finance/securities',
+      '/api/finance/alerts', '/api/performance/team', '/api/authority-letters', '/api/tax-rates', '/api/approvals',
+      `/api/reports/profit-loss?from=2000-01-01&to=${today}`, '/api/reports/aging', '/api/reports/bg-usage', '/api/year-close?fiscalYear=2025-26',
+      '/api/admin/audit'
+    ];
+    for (const who of [admin, accounts]) {
+      for (const url of screens) {
+        const r = await who('GET', url);
+        expect([url, r.status]).toEqual([url, 200]);
+      }
+    }
+    // Seeing is not doing: admin cannot approve, dispatch or post.
+    expect((await admin('POST', '/api/vouchers', { kind: 'payment', moneyAccountId: I.accounts['1101'], mode: 'cash', narration: 'x y z', lines: [{ accountId: I.accounts['5500'], amount: '1' }] })).status).toBe(403);
+  });
+});

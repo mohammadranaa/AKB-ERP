@@ -257,7 +257,7 @@ describe('securities', () => {
     expect(list.body.find((x: any) => x.supplier_id === I.parties.S002).codes_over_security).toBeGreaterThan(0);
     // The admin is reminded too, but does not see the owner's figures.
     expect((await admin('GET', '/api/finance/alerts')).status).toBe(200);
-    expect((await admin('GET', '/api/finance/overview')).status).toBe(403);
+    expect((await admin('GET', '/api/finance/overview')).status).toBe(200); // admin sees everything (016)
     expect((await sales2('GET', '/api/finance/alerts')).status).toBe(403);
   });
 });

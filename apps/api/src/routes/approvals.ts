@@ -6,11 +6,12 @@ import { audit } from '../lib/audit.js';
 import { notFound, rule } from '../lib/errors.js';
 
 export async function approvalRoutes(app: FastifyInstance) {
-  // Everything waiting for a decision that the signed-in user is allowed to make.
-  app.get('/', { preHandler: requirePerm('og.approve', 'journal.approve', 'reversal.approve', 'stock.adjust.approve') }, async (req) =>
+  // Everything waiting for a decision: what the user may decide, or all of it for those who see everything (audit.read).
+  app.get('/', { preHandler: requirePerm('og.approve', 'journal.approve', 'reversal.approve', 'stock.adjust.approve', 'audit.read') }, async (req) =>
     app.read(req, async (c) => {
       const u = req.user!;
-      const ogs = can(u, 'og.approve')
+      const all = can(u, 'audit.read');
+      const ogs = all || can(u, 'og.approve')
         ? await many(
             c,
             `select o.id, o.og_no, o.business_date, o.approval_reasons, o.submitted_at, p.name_en as customer_name, p.city,
@@ -19,7 +20,7 @@ export async function approvalRoutes(app: FastifyInstance) {
               where o.status = 'submitted' order by o.submitted_at`
           )
         : [];
-      const journals = can(u, 'journal.approve')
+      const journals = all || can(u, 'journal.approve')
         ? await many(
             c,
             `select e.id, e.business_date, e.narration, e.created_at, cu.full_name as requested_by, e.created_by,
@@ -28,7 +29,7 @@ export async function approvalRoutes(app: FastifyInstance) {
               where e.status = 'pending_approval' order by e.created_at`
           )
         : [];
-      const reversals = can(u, 'reversal.approve')
+      const reversals = all || can(u, 'reversal.approve')
         ? await many(
             c,
             `select r.id, r.reason, r.requested_at, cu.full_name as requested_by, r.requested_by as requested_by_id,
@@ -38,7 +39,7 @@ export async function approvalRoutes(app: FastifyInstance) {
               where r.status = 'pending' order by r.requested_at`
           )
         : [];
-      const adjustments = can(u, 'stock.adjust.approve')
+      const adjustments = all || can(u, 'stock.adjust.approve')
         ? await many(
             c,
             `select a.id, a.adj_no, a.business_date, a.bags, a.reason, a.requested_at, a.requested_by as requested_by_id,

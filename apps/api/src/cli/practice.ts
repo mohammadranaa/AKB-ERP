@@ -63,7 +63,7 @@ export async function addPracticeData(c: Client, date: string): Promise<{ ogs: s
   const plan: Record<string, { product: string; at: string; bags: number; rate: string }> = {
     S002: { product: 'SONA-U', at: 'SWL', bags: 1200, rate: '4250.00' },   // FFC, on the HBL BG
     S001: { product: 'SARS-U', at: 'MUL', bags: 800, rate: '4230.00' },    // Fatima, on the Meezan BG (second agency)
-    S003: { product: 'ENG-U', at: 'CS001', bags: 1500, rate: '4240.00' }   // Engro, on the security cheque, held at the plant
+    S003: { product: 'ENG-U', at: 'CS001', bags: 1000, rate: '4240.00' }   // Engro, on the security cheque, held at the plant
   };
   const companyOrders: string[] = [];
   const purchases = await accountId(db, ACC.purchases);
@@ -79,8 +79,8 @@ export async function addPracticeData(c: Client, date: string): Promise<{ ogs: s
     const credit = [0, 30, 45, 60, 90, 180].includes(s.credit_days ?? -1) ? s.credit_days! : 30;
     const o = (await c.query(
       `insert into company_orders(order_no, company_order_no, order_date, firm_id, dealer_code_id, supplier_id, product_id, location_id,
-                                  bags, rate, bg_charge_per_bag, credit_days, note, created_by, security_id)
-       values (next_doc_no('PO',$1), $2, $1, $3, $4, $5, $6, $7, $8, $9, '10.00', $10, 'Practice order (made-up data)', $11, $12)
+                                  bags, rate, bg_charge_per_bag, credit_days, note, created_by, security_id, payment_mode)
+       values (next_doc_no('PO',$1), $2, $1, $3, $4, $5, $6, $7, $8, $9, '10.00', $10, 'Practice order (made-up data)', $11, $12, 'bg')
        returning id, order_no`,
       [date, `PR-${Date.now().toString().slice(-6)}${n}`, s.firm_id, s.dealer_code_id, s.supplier_id, products[p.product], branches[p.at],
         p.bags, p.rate, credit, by, s.id]

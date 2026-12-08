@@ -462,3 +462,92 @@ describe('accounts and admin see everything', () => {
     expect((await admin('POST', '/api/vouchers', { kind: 'payment', moneyAccountId: I.accounts['1101'], mode: 'cash', narration: 'x y z', lines: [{ accountId: I.accounts['5500'], amount: '1' }] })).status).toBe(403);
   });
 });
+
+describe('company orders: payment mode, booking against a BG or facility, stock at the plant', () => {
+  it('anyone booking an order sees what is free on each BG and facility, and books against one', async () => {
+    const back = await procure('GET', `/api/purchases/backing?dealerCodeId=${dealerCodeId}`);
+    expect(back.status).toBe(200); // procurement has no finance access, but sees what it can book against
+    const bg = back.body.securities.find((x: any) => x.company_ref_no === '24832');
+    expect(bg).toBeDefined();
+    expect(p(bg.free)).toBeGreaterThan(0n);
+    // Bank guarantee mode needs the BG.
+    expect((await procure('POST', '/api/purchases/orders', order({ bags: 10, paymentMode: 'bg' }))).status).toBe(422);
+    const o = await procure('POST', '/api/purchases/orders', order({ bags: 10, paymentMode: 'bg', securityId: bg.id }));
+    expect(o.status).toBe(200);
+    const after = await procure('GET', `/api/purchases/backing?dealerCodeId=${dealerCodeId}`);
+    expect(p(after.body.securities.find((x: any) => x.id === bg.id).free)).toBe(p(bg.free) - 10n * (425000n + 0n));
+    // More than is free is refused unless confirmed.
+    const tooBig = Number(p(after.body.securities.find((x: any) => x.id === bg.id).free) / 425000n) + 10;
+    expect((await procure('POST', '/api/purchases/orders', order({ bags: tooBig, paymentMode: 'bg', securityId: bg.id }))).status).toBe(422);
+    // Cash and cheque need nothing more; a cheque number can be kept.
+    const ch = await procure('POST', '/api/purchases/orders', order({ bags: 10, paymentMode: 'cheque', paymentRef: '00451223' }));
+    expect(ch.status).toBe(200);
+    const d = await procure('GET', `/api/purchases/orders/${ch.body.id}`);
+    expect([d.body.payment_mode, d.body.payment_ref, d.body.security_id]).toEqual(['cheque', '00451223', null]);
+    // A bank facility (the DCF) pays the company.
+    const dcf = back.body.facilities.find((f: any) => f.kind === 'dcf');
+    const fo = await procure('POST', '/api/purchases/orders', order({ bags: 10, paymentMode: 'facility', facilityId: dcf.id }));
+    expect(fo.status).toBe(200);
+    expect((await procure('GET', `/api/purchases/orders/${fo.body.id}`)).body.facility_kind).toBe('dcf');
+    const f2 = await procure('GET', `/api/purchases/backing?dealerCodeId=${dealerCodeId}`);
+    expect(p(f2.body.facilities.find((f: any) => f.id === dcf.id).committed)).toBe(p(dcf.committed) + 4250000n);
+  });
+
+  it('an order held at the company plant goes into stock straight away, and comes out if cancelled', async () => {
+    const stock = async () => Number((await ownerQuery(
+      'select coalesce(sum(bags),0)::int as b from stock_movements where branch_id = $1 and product_id = $2', [I.branches.CS001, I.products['ENG-U']]))[0].b);
+    const before = await stock();
+    const dc = Number((await ownerQuery("select id from dealer_codes where code = 'EN-40177'"))[0].id);
+    const o = await procure('POST', '/api/purchases/orders', order({ dealerCodeId: dc, productId: I.products['ENG-U'], locationId: I.branches.CS001, bags: 300 }));
+    expect(o.status).toBe(200);
+    expect(o.body.receivedBags).toBe(300);
+    expect(await stock()).toBe(before + 300);
+    const d = await procure('GET', `/api/purchases/orders/${o.body.id}`);
+    expect(d.body.received_bags).toBe(300);
+    expect(d.body.auto_received).toBe(true);
+    // More bags on the order arrive too; the location can no longer change.
+    expect((await procure('PUT', `/api/purchases/orders/${o.body.id}`, { ...order({ locationId: I.branches.CS001, bags: 350 }), dealerCodeId: undefined, productId: undefined })).body.receivedBags).toBe(50);
+    expect(await stock()).toBe(before + 350);
+    expect((await procure('PUT', `/api/purchases/orders/${o.body.id}`, { ...order({ locationId: I.branches.SWL, bags: 350 }), dealerCodeId: undefined, productId: undefined })).status).toBe(422);
+    // Not on the goods receipt list: nothing to receive.
+    const open = await dist('GET', '/api/purchases/open-for-receipt');
+    expect(open.body.some((x: any) => Number(x.id) === Number(o.body.id))).toBe(false);
+    // Cancelled before anything is sold: the bags come out of stock.
+    expect((await procure('POST', `/api/purchases/orders/${o.body.id}/cancel`, { reason: 'Booked twice' })).status).toBe(200);
+    expect(await stock()).toBe(before);
+  });
+
+  it('every dispatched bag is traced to its company order, and sale invoices can be followed by party, product and company order', async () => {
+    const dc = Number((await ownerQuery("select id from dealer_codes where code = 'EN-40177'"))[0].id);
+    // The oldest stock at the plant may come from earlier orders, so use a fresh product location: dispatch more than is older.
+    const o = await procure('POST', '/api/purchases/orders', order({ dealerCodeId: dc, productId: I.products['ENG-U'], locationId: I.branches.CS001, bags: 100, companyOrderNo: 'TRACE-1' }));
+    const og = await sales2('POST', '/api/ogs', {
+      customerId: I.parties.C006, branchId: I.branches.CS001, terms: 'credit', creditDays: 30, lines: [{ productId: I.products['ENG-U'], bags: 30, rate: '4500' }]
+    });
+    expect(og.body.status).toBe('approved');
+    const [line] = await ownerQuery('select id from og_lines where og_id = $1', [og.body.id]);
+    const disp = await dist('POST', `/api/ogs/${og.body.id}/dispatches`, {
+      truckNo: 'TRC-1', vehicleDetails: 'Hino', driverName: 'Akram', driverPhone: '0300-1112223', freightSettlement: 'none',
+      photos: [{ mime: 'image/jpeg', data: PHOTO }], lines: [{ ogLineId: Number(line.id), bags: 30 }]
+    });
+    expect(disp.status).toBe(200);
+    const traced = await ownerQuery(
+      `select sum(x.bags)::int as b from dispatch_line_orders x join dispatch_lines dl on dl.id = x.dispatch_line_id where dl.dispatch_id = $1`, [disp.body.id]);
+    expect(traced[0].b).toBe(30);
+    // Oldest order first: if older plant orders still had bags, they were used; the new order shows what it sold.
+    const all = await ownerQuery('select x.company_order_id, x.bags from dispatch_line_orders x join dispatch_lines dl on dl.id = x.dispatch_line_id where dl.dispatch_id = $1', [disp.body.id]);
+    const inv = await accounts('GET', `/api/sale-invoices?companyOrderId=${all[0].company_order_id}`);
+    expect(inv.body.rows.some((r: any) => r.invoice_no === disp.body.invoiceNo)).toBe(true);
+    expect(inv.body.rows.find((r: any) => r.invoice_no === disp.body.invoiceNo).company_order_nos).toBeTruthy();
+    void o;
+    for (const g of ['party', 'product', 'company_order', 'company', 'rep', 'source']) {
+      const r = await accounts('GET', `/api/sale-invoices?groupBy=${g}`);
+      expect([g, r.status]).toEqual([g, 200]);
+      expect(r.body.groups.length).toBeGreaterThan(0);
+    }
+    const byProduct = await accounts('GET', `/api/sale-invoices?productId=${I.products['ENG-U']}&customerId=${I.parties.C006}`);
+    expect(byProduct.body.rows.every((r: any) => r.customer_id === I.parties.C006)).toBe(true);
+    const f = await accounts('GET', '/api/sale-invoices/filters');
+    expect(f.body.companyOrders.length).toBeGreaterThan(0);
+  });
+});

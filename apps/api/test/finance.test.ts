@@ -242,6 +242,12 @@ describe('securities', () => {
     const o = await finance('POST', '/api/purchases/orders', {
       dealerCodeId: dc.body.id, productId: I.products['SONA-U'], locationId: I.branches.SWL, bags: 100, rate: '4000', creditDays: 30, securityId: s.body.id
     });
+    expect(o.status).toBe(422); // more than the BG has free: refused unless confirmed
+    const o2 = await finance('POST', '/api/purchases/orders', {
+      dealerCodeId: dc.body.id, productId: I.products['SONA-U'], locationId: I.branches.SWL, bags: 100, rate: '4000', creditDays: 30, securityId: s.body.id,
+      allowOver: true
+    });
+    Object.assign(o, o2);
     await procure('POST', `/api/purchases/orders/${o.body.id}/invoices`, { invoiceNo: 'OVER-1', bags: 100, invoiceDate: plus(-20) });
     const alerts = (await finance('GET', '/api/finance/alerts')).body;
     const over = alerts.find((a: any) => a.key === `dc-over-${dc.body.id}`);

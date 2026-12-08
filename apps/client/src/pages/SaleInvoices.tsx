@@ -6,49 +6,110 @@ import { api, qs } from '../lib/api';
 import { bags, d, dt, rs } from '../lib/format';
 import { fromP, toP } from '../lib/money';
 import { useSession } from '../lib/session';
-import { Empty, ErrorBox, Kpi, Loading, PageHead, Panel, useApi } from '../components/ui';
+import { Empty, ErrorBox, Kpi, Loading, PageHead, Panel, Seg, useApi } from '../components/ui';
 
 function monthStart(date: string) {
   return `${date.slice(0, 8)}01`;
 }
 
+const GROUPS: [string, string][] = [['', 'Every invoice'], ['party', 'Party-wise'], ['product', 'Product-wise'], ['company_order', 'Company order-wise'], ['company', 'Company-wise'], ['rep', 'Sales officer-wise'], ['source', 'Source-wise']];
+const GROUP_FILTER: Record<string, string> = { party: 'customerId', product: 'productId', company_order: 'companyOrderId', company: 'company', rep: 'repId', source: 'branchId' };
+
+function saveCsv(name: string, head: string[], rows: (string | number | null | undefined)[][]) {
+  const esc = (v: string) => (/[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
+  const text = [head, ...rows].map((r) => r.map((v) => esc(v === null || v === undefined ? '' : String(v))).join(',')).join('\r\n');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob(['\ufeff' + text], { type: 'text/csv;charset=utf-8' }));
+  a.download = `${name}.csv`;
+  a.click();
+}
+
 export function SaleInvoices() {
   const { me } = useSession();
   const nav = useNavigate();
-  const [from, setFrom] = useState(monthStart(me!.businessDate));
-  const [to, setTo] = useState(me!.businessDate);
+  const [f, setF] = useState<Record<string, string>>({ from: monthStart(me!.businessDate), to: me!.businessDate });
   const [q, setQ] = useState('');
-  const [search, setSearch] = useState('');
-  const list = useApi(() => api.get(`/api/sale-invoices${qs({ from, to, q: search })}`), [from, to, search]);
+  const [groupBy, setGroupBy] = useState('');
+  const set = (k: string, v: string) => setF((x) => ({ ...x, [k]: v }));
+  const list = useApi(() => api.get(`/api/sale-invoices${qs({ ...f, groupBy: groupBy || undefined })}`), [JSON.stringify(f), groupBy]);
+  const opts = useApi(() => api.get('/api/sale-invoices/filters'), []);
+  const customers = useApi(() => api.get('/api/parties?kind=customer'), []);
+  const products = useApi(() => api.get('/api/products'), []);
+  const branches = useApi(() => api.get('/api/branches'), []);
   const x = list.data;
+  const active = Object.entries(f).filter(([k, v]) => v && !['from', 'to'].includes(k)).length;
+  const sel = (k: string, label: string, options: [string, string][]) => (
+    <label className="field" style={{ minWidth: 170 }}>
+      <span>{label}</span>
+      <select className="input" value={f[k] ?? ''} onChange={(e) => set(k, e.target.value)}>
+        <option value="">All</option>
+        {options.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+      </select>
+    </label>
+  );
   return (
     <>
-      <PageHead kicker="Sales" title="Sale invoices" sub="One invoice for every truck dispatched, numbered SI. Open one to print it for the party." />
-      <div className="row no-print" style={{ marginBottom: 12, flexWrap: 'wrap', gap: 8 }}>
-        <input type="date" className="input" style={{ width: 'auto' }} value={from} max={to} onChange={(e) => setFrom(e.target.value)} aria-label="From" />
-        <span className="muted">to</span>
-        <input type="date" className="input" style={{ width: 'auto' }} value={to} min={from} onChange={(e) => setTo(e.target.value)} aria-label="To" />
-        <form className="row" onSubmit={(e) => { e.preventDefault(); setSearch(q.trim()); }}>
-          <input className="input" style={{ width: 280 }} value={q} onChange={(e) => setQ(e.target.value)}
-            placeholder="Invoice, OG, manual no., gate pass, bilty, truck or party" aria-label="Search" />
-          <button className="btn">Search</button>
-          {search && <button type="button" className="btn btn-sm" onClick={() => { setQ(''); setSearch(''); }}>Clear</button>}
-        </form>
+      <PageHead kicker="Sales" title="Sale invoices" sub="One invoice for every truck dispatched, numbered SI. Filter and group them party-wise, product-wise or company order-wise.">
+        {x && <button className="btn" onClick={() => groupBy
+          ? saveCsv(`sale-invoices-${groupBy}-${f.from}-${f.to}`, ['Group', 'Invoices', 'Bags', 'Tons', 'Goods', 'Tax', 'Freight', 'Net'],
+            x.groups.map((g: any) => [g.label, g.invoices, g.bags, g.tons, g.goods, g.tax, g.freight, g.net]))
+          : saveCsv(`sale-invoices-${f.from}-${f.to}`, ['Invoice', 'Date', 'Manual no.', 'Party', 'City', 'OG', 'Company order', 'Product', 'Company', 'Bags', 'Tons', 'Gate pass', 'Bilty', 'Truck', 'Source', 'Sales officer', 'Gross', 'Tax', 'Freight', 'Net'],
+            x.rows.map((r: any) => [r.invoice_no, r.invoice_date, r.manual_invoice_no, r.customer_name, r.customer_city, r.og_no, r.company_order_nos, r.products, r.suppliers, r.bags, r.tons, r.gate_pass_no, r.bilty_no, r.truck_no, r.branch_code, r.rep_name, r.goods_value, r.tax_value, r.freight_value, r.net]))}>Save as CSV</button>}
+        <button className="btn" onClick={() => window.print()}>Print</button>
+      </PageHead>
+      <div className="panel no-print" style={{ padding: 12, marginBottom: 12 }}>
+        <div className="row" style={{ flexWrap: 'wrap', gap: 10, alignItems: 'flex-end' }}>
+          <label className="field"><span>From</span><input type="date" className="input" value={f.from} max={f.to} onChange={(e) => set('from', e.target.value)} /></label>
+          <label className="field"><span>To</span><input type="date" className="input" value={f.to} min={f.from} onChange={(e) => set('to', e.target.value)} /></label>
+          {sel('customerId', 'Party', (customers.data ?? []).map((c: any) => [String(c.id), `${c.name_en}${c.city ? ` · ${c.city}` : ''}`]))}
+          {sel('productId', 'Product', (products.data ?? []).map((p: any) => [String(p.id), p.name_en]))}
+          {sel('companyOrderId', 'Company order', (opts.data?.companyOrders ?? []).map((o: any) => [String(o.id), `${o.company_order_no ? `CO ${o.company_order_no}` : o.order_no} · ${o.supplier_name} · ${o.product_name}`]))}
+          {sel('company', 'Company', (opts.data?.companies ?? []).map((c: string) => [c, c]))}
+          {sel('repId', 'Sales officer', (opts.data?.reps ?? []).map((r: any) => [String(r.id), r.full_name]))}
+          {sel('branchId', 'Supplied from', (branches.data ?? []).filter((b: any) => b.active).map((b: any) => [String(b.id), `${b.code} · ${b.name_en}`]))}
+          {sel('terms', 'Payment', [['credit', 'Credit'], ['cbd', 'Cash before delivery']])}
+          {sel('delivery', 'Delivery', [['pohnch', 'Pohnch (AKB delivers)'], ['x', 'X (party collects)']])}
+          <form className="row" style={{ gap: 6 }} onSubmit={(e) => { e.preventDefault(); set('q', q.trim()); }}>
+            <label className="field"><span>Search</span><input className="input" style={{ width: 230 }} value={q} onChange={(e) => setQ(e.target.value)} placeholder="Invoice, OG, manual no., gate pass, bilty, truck" /></label>
+            <button className="btn">Search</button>
+          </form>
+          {(active > 0 || q) && <button className="btn btn-sm" onClick={() => { setQ(''); setF({ from: f.from, to: f.to }); }}>Clear filters</button>}
+        </div>
+        <div style={{ marginTop: 10 }}><Seg value={groupBy} options={GROUPS} onChange={setGroupBy} /></div>
       </div>
       {x && (
         <div className="grid4" style={{ marginBottom: 12 }}>
-          <Kpi label="Invoices" value={String(x.rows.length)} sub={`${bags(x.totals.bags)} bags`} />
-          <Kpi label="Goods" value={rs(x.totals.goods)} />
+          <Kpi label="Invoices" value={String(x.totals.invoices)} sub={`${bags(x.totals.bags)} bags`} />
+          <Kpi label="Goods" value={rs(x.totals.goods, { keepZero: true })} />
           <Kpi label="Taxes and freight" value={rs(fromP(toP(x.totals.tax) + toP(x.totals.freight)), { keepZero: true })} sub={`tax ${rs(x.totals.tax, { keepZero: true })} · freight ${rs(x.totals.freight, { keepZero: true })}`} />
-          <Kpi label="Net invoiced" value={rs(x.totals.net)} />
+          <Kpi label="Net invoiced" value={rs(x.totals.net, { keepZero: true })} />
         </div>
       )}
       <Panel pad={false}>
-        {list.loading && !x ? <Loading /> : list.error ? <ErrorBox error={list.error} onRetry={list.reload} /> : !x.rows.length ? <Empty>No invoices for these dates.</Empty> : (
+        {list.loading && !x ? <Loading /> : list.error ? <ErrorBox error={list.error} onRetry={list.reload} /> : groupBy ? (
+          !x.groups.length ? <Empty>No invoices for these filters.</Empty> : (
+            <div className="table-wrap">
+              <table className="t">
+                <thead><tr><th>{GROUPS.find((g) => g[0] === groupBy)![1].replace('-wise', '')}</th><th className="num">Invoices</th><th className="num">Bags</th><th className="num">Tons</th><th className="num">Goods</th>
+                  {!['product', 'company', 'company_order'].includes(groupBy) && <><th className="num">Tax</th><th className="num">Freight</th><th className="num">Net</th></>}</tr></thead>
+                <tbody>
+                  {x.groups.map((g: any) => (
+                    <tr key={g.key} className={g.key !== '-' ? 'click' : ''} onClick={() => { if (g.key !== '-') { set(GROUP_FILTER[groupBy]!, g.key); setGroupBy(''); } }}>
+                      <td>{g.label}</td><td className="num">{g.invoices}</td><td className="num">{bags(g.bags)}</td><td className="num">{Number(g.tons).toLocaleString('en-IN')}</td>
+                      <td className="num">{rs(g.goods, { keepZero: true })}</td>
+                      {!['product', 'company', 'company_order'].includes(groupBy) && <><td className="num">{toP(g.tax ?? '0') ? rs(g.tax) : '—'}</td><td className="num">{toP(g.freight ?? '0') ? rs(g.freight) : '—'}</td><td className="num"><strong>{rs(g.net, { keepZero: true })}</strong></td></>}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <div className="small muted" style={{ padding: 10 }}>Click a row to see its invoices. Product, company and company order are counted by bags on each invoice (one invoice can carry several products).</div>
+            </div>
+          )
+        ) : !x.rows.length ? <Empty>No invoices for these filters.</Empty> : (
           <div className="table-wrap">
             <table className="t">
               <thead><tr>
-                <th>Invoice</th><th>Date</th><th>Manual no.</th><th>Party</th><th>OG</th><th>Product</th><th className="num">Bags</th>
+                <th>Invoice</th><th>Date</th><th>Manual no.</th><th>Party</th><th>OG</th><th>Company order</th><th>Product</th><th className="num">Bags</th>
                 <th>Gate pass · bilty</th><th className="num">Gross</th><th className="num">Tax</th><th className="num">Freight</th><th className="num">Net</th>
               </tr></thead>
               <tbody>
@@ -58,7 +119,8 @@ export function SaleInvoices() {
                     <td>{d(r.invoice_date)}</td>
                     <td>{r.manual_invoice_no ?? '—'}</td>
                     <td>{r.customer_name}<div className="small muted">{r.customer_city}</div></td>
-                    <td>{r.og_no}<div className="small muted">{r.branch_code}</div></td>
+                    <td>{r.og_no}<div className="small muted">{r.branch_code}{r.rep_name ? ` · ${r.rep_name}` : ''}</div></td>
+                    <td className="small">{r.company_order_nos ?? '—'}</td>
                     <td className="small">{r.products}<div className="muted">{r.suppliers}</div></td>
                     <td className="num">{bags(r.bags)}</td>
                     <td className="small">{r.gate_pass_no}{r.bilty_no && <div className="muted">bilty {r.bilty_no}</div>}<div className="muted">{r.truck_no}</div></td>

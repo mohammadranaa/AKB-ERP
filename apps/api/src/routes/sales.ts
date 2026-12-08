@@ -822,9 +822,14 @@ export async function salesRoutes(app: FastifyInstance) {
            t.name_en as transporter_name, rep.full_name as rep_name, e.entry_no, e.reversed_by is not null as reversed,
            f.code as firm_code, f.name as firm_name, f.legal_name as firm_legal_name, f.address as firm_address, f.phone as firm_phone,
            f.ntn as firm_ntn, f.strn as firm_strn, u.full_name as created_by_name, d.created_at,
-           (select string_agg(distinct coalesce(co.company_order_no, co.order_no), ', ')
-              from authority_letters al join company_orders co on co.id = al.company_order_id
-             where al.og_id = o.id and al.status <> 'cancelled') as company_order_nos
+           coalesce(
+             (select string_agg(distinct coalesce('CO ' || co.company_order_no, co.order_no), ', ')
+                from dispatch_line_orders x join dispatch_lines dl on dl.id = x.dispatch_line_id join company_orders co on co.id = x.company_order_id
+               where dl.dispatch_id = d.id),
+             (select string_agg(distinct coalesce('CO ' || co.company_order_no, co.order_no), ', ')
+                from authority_letters al join company_orders co on co.id = al.company_order_id
+               where al.og_id = o.id and al.status <> 'cancelled')) as company_order_nos,
+           o.rep_user_id, d.branch_id, e.firm_id
       from sale_invoices si
       join dispatches d on d.id = si.dispatch_id
       join ogs o on o.id = d.og_id
@@ -841,35 +846,114 @@ export async function salesRoutes(app: FastifyInstance) {
     if (!can(req.user, 'money.read')) throw forbidden('Sale invoices show amounts, which your role cannot see. The gate pass has the bags and vehicle.');
   };
 
+  const InvoiceFilter = z.object({
+    from: DateStr.optional(),
+    to: DateStr.optional(),
+    customerId: z.coerce.number().int().optional(),
+    productId: z.coerce.number().int().optional(),
+    companyOrderId: z.coerce.number().int().optional(),
+    /** The company that made the product (FFC, Engro, Fatima…). */
+    company: z.string().trim().max(60).optional(),
+    repId: z.coerce.number().int().optional(),
+    branchId: z.coerce.number().int().optional(),
+    firmId: z.coerce.number().int().optional(),
+    terms: z.enum(['credit', 'cbd']).optional(),
+    delivery: z.enum(['pohnch', 'x']).optional(),
+    /** Invoice, OG, manual invoice, gate pass, bilty or truck number, or the customer's name. */
+    q: z.string().trim().max(60).optional(),
+    groupBy: z.enum(['party', 'product', 'company_order', 'company', 'rep', 'source']).optional()
+  });
+
+  const FILTER_SQL = `
+    ($1::date is null or si.invoice_date >= $1) and ($2::date is null or si.invoice_date <= $2)
+    and ($3::int is null or o.customer_id = $3)
+    and ($4::int is null or exists (select 1 from dispatch_lines fl where fl.dispatch_id = d.id and fl.product_id = $4))
+    and ($5::int is null or exists (select 1 from dispatch_line_orders fx join dispatch_lines fl on fl.id = fx.dispatch_line_id
+                                     where fl.dispatch_id = d.id and fx.company_order_id = $5))
+    and ($6::text is null or exists (select 1 from dispatch_lines fl join products fp on fp.id = fl.product_id
+                                      where fl.dispatch_id = d.id and fp.manufacturer = $6))
+    and ($7::int is null or o.rep_user_id = $7)
+    and ($8::int is null or d.branch_id = $8)
+    and ($9::int is null or e.firm_id = $9)
+    and ($10::text is null or o.terms = $10)
+    and ($11::text is null or d.delivery = $11)
+    and ($12::text is null or concat_ws(' ', si.invoice_no, o.og_no, o.manual_invoice_no, d.gate_pass_no, d.bilty_no, d.truck_no, cu.name_en, cu.code)
+         ilike '%' || $12 || '%')`;
+
   app.get('/sale-invoices', { preHandler: canInvoices }, async (req) => {
     needMoney(req);
-    const q = z
-      .object({
-        from: DateStr.optional(),
-        to: DateStr.optional(),
-        customerId: z.coerce.number().int().optional(),
-        /** Invoice, OG, manual invoice, gate pass, bilty or truck number, or the customer's name. */
-        q: z.string().trim().max(60).optional()
-      })
-      .parse(req.query);
+    const q = InvoiceFilter.parse(req.query);
+    const params = [q.from ?? null, q.to ?? null, q.customerId ?? null, q.productId ?? null, q.companyOrderId ?? null, q.company || null,
+      q.repId ?? null, q.branchId ?? null, q.firmId ?? null, q.terms ?? null, q.delivery ?? null, q.q || null];
     return app.read(req, async (c) => {
       const rows = await many<{ goods_value: string; tax_value: string; freight_value: string; net: string; bags: string }>(
-        c,
-        `${INVOICE_SQL}
-          where ($1::date is null or si.invoice_date >= $1) and ($2::date is null or si.invoice_date <= $2)
-            and ($3::int is null or o.customer_id = $3)
-            and ($4::text is null or concat_ws(' ', si.invoice_no, o.og_no, o.manual_invoice_no, d.gate_pass_no, d.bilty_no, d.truck_no, cu.name_en, cu.code)
-                 ilike '%' || $4 || '%')
-          order by si.invoice_date desc, si.id desc limit 1000`,
-        [q.from ?? null, q.to ?? null, q.customerId ?? null, q.q || null]
-      );
+        c, `${INVOICE_SQL} where ${FILTER_SQL} order by si.invoice_date desc, si.id desc limit 2000`, params);
       const sum = (k: 'goods_value' | 'tax_value' | 'freight_value' | 'net') => fromPaisa(rows.reduce((t, r) => t + toPaisa(r[k]), 0n));
+      let groups: unknown[] = [];
+      if (q.groupBy) {
+        // Product and company order are counted bag by bag (an invoice can carry several); the rest invoice by invoice.
+        const base = `from sale_invoices si join dispatches d on d.id = si.dispatch_id join ogs o on o.id = d.og_id
+                        join parties cu on cu.id = o.customer_id left join journal_entries e on e.id = d.journal_entry_id
+                       where ${FILTER_SQL}`;
+        const byInvoice = (key: string, label: string, join = '') =>
+          `select ${key} as key, ${label} as label, count(*)::int as invoices,
+                  sum((select sum(bags) from dispatch_lines dl where dl.dispatch_id = d.id))::int as bags,
+                  round(sum((select sum(dl.bags * p.bag_kg) from dispatch_lines dl join products p on p.id = dl.product_id where dl.dispatch_id = d.id)) / 1000, 3) as tons,
+                  sum(d.goods_value) as goods, sum(d.tax_value) as tax, sum(d.freight_value) as freight,
+                  sum(d.goods_value + d.freight_value - d.discount_value + d.tax_value) as net
+             from (select si.id as si_id, d.*, o.customer_id, o.rep_user_id ${base}) d ${join}
+            group by 1, 2 order by net desc nulls last`;
+        const sqlByGroup: Record<string, string> = {
+          party: byInvoice('cu.id::text', "cu.name_en || coalesce(' · ' || cu.city, '')", 'join parties cu on cu.id = d.customer_id'),
+          rep: byInvoice("coalesce(r.id::text, '-')", "coalesce(r.full_name, 'No sales officer')", 'left join users r on r.id = d.rep_user_id'),
+          source: byInvoice('b.id::text', "b.code || ' · ' || b.name_en", 'join branches b on b.id = d.branch_id'),
+          product: `select p.id::text as key, p.name_en as label, count(distinct si.id)::int as invoices, sum(dl.bags)::int as bags,
+                           round(sum(dl.bags * p.bag_kg) / 1000, 3) as tons, sum(dl.bags * ol.rate) as goods, null as tax, null as freight, null as net
+                      ${base.replace('where', 'join dispatch_lines dl on dl.dispatch_id = d.id join og_lines ol on ol.id = dl.og_line_id join products p on p.id = dl.product_id where')}
+                     group by 1, 2 order by goods desc`,
+          company: `select p.manufacturer as key, p.manufacturer as label, count(distinct si.id)::int as invoices, sum(dl.bags)::int as bags,
+                           round(sum(dl.bags * p.bag_kg) / 1000, 3) as tons, sum(dl.bags * ol.rate) as goods, null as tax, null as freight, null as net
+                      ${base.replace('where', 'join dispatch_lines dl on dl.dispatch_id = d.id join og_lines ol on ol.id = dl.og_line_id join products p on p.id = dl.product_id where')}
+                     group by 1, 2 order by goods desc`,
+          company_order: `select coalesce(co.id::text, '-') as key,
+                                 coalesce(coalesce('CO ' || co.company_order_no, co.order_no) || ' · ' || sp.name_en || ' · ' || cp.name_en, 'Not from a company order (opening stock, transfers)') as label,
+                                 count(distinct si.id)::int as invoices, sum(coalesce(x.bags, dl.bags))::int as bags,
+                                 round(sum(coalesce(x.bags, dl.bags) * p.bag_kg) / 1000, 3) as tons, sum(coalesce(x.bags, dl.bags) * ol.rate) as goods,
+                                 null as tax, null as freight, null as net
+                            ${base.replace('where', `join dispatch_lines dl on dl.dispatch_id = d.id join og_lines ol on ol.id = dl.og_line_id
+                              join products p on p.id = dl.product_id
+                              left join lateral (select x.company_order_id, x.bags from dispatch_line_orders x where x.dispatch_line_id = dl.id
+                                                 union all
+                                                 select null, dl.bags - coalesce((select sum(bags) from dispatch_line_orders y where y.dispatch_line_id = dl.id), 0)
+                                                  where dl.bags > coalesce((select sum(bags) from dispatch_line_orders y where y.dispatch_line_id = dl.id), 0)) x on true
+                              left join company_orders co on co.id = x.company_order_id left join parties sp on sp.id = co.supplier_id
+                              left join products cp on cp.id = co.product_id where`)}
+                           group by 1, 2 order by goods desc`
+        };
+        groups = await many(c, sqlByGroup[q.groupBy]!, params);
+      }
       return {
         rows,
-        totals: { bags: rows.reduce((t, r) => t + Number(r.bags), 0), goods: sum('goods_value'), tax: sum('tax_value'), freight: sum('freight_value'), net: sum('net') }
+        groups,
+        totals: { invoices: rows.length, bags: rows.reduce((t, r) => t + Number(r.bags), 0), goods: sum('goods_value'), tax: sum('tax_value'), freight: sum('freight_value'), net: sum('net') }
       };
     });
   });
+
+  // Choices for the sale invoice filters.
+  app.get('/sale-invoices/filters', { preHandler: canInvoices }, async (req) =>
+    app.read(req, async (c) => ({
+      companies: (await many<{ m: string }>(c, 'select distinct manufacturer as m from products where manufacturer is not null order by 1')).map((r) => r.m),
+      companyOrders: await many(
+        c,
+        `select co.id, co.order_no, co.company_order_no, co.order_date, s.name_en as supplier_name, p.name_en as product_name
+           from company_orders co join parties s on s.id = co.supplier_id join products p on p.id = co.product_id
+          where exists (select 1 from dispatch_line_orders x where x.company_order_id = co.id)
+          order by co.order_date desc, co.id desc limit 500`
+      ),
+      reps: await many(c, `select distinct u.id, u.full_name from ogs o join users u on u.id = o.rep_user_id order by u.full_name`)
+    }))
+  );
 
   app.get('/sale-invoices/:id', { preHandler: canInvoices }, async (req) => {
     needMoney(req);

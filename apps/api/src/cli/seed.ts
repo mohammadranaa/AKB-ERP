@@ -262,8 +262,8 @@ export async function seed(url: string, opts: { date: string; log?: (s: string) 
 
     await c.query(
       `insert into company_orders(order_no, company_order_no, order_date, firm_id, dealer_code_id, supplier_id, product_id, location_id,
-                                  bags, rate, bg_charge_per_bag, credit_days, note, created_by, security_id)
-       values (next_doc_no('PO',$1),'CO-77120',$1,$2,$3,$4,$5,$6,2000,'4250.00','12.00',30,'Demo order',$7,$8)`,
+                                  bags, rate, bg_charge_per_bag, credit_days, note, created_by, security_id, payment_mode)
+       values (next_doc_no('PO',$1),'CO-77120',$1,$2,$3,$4,$5,$6,2000,'4250.00','12.00',30,'Demo order',$7,$8,'bg')`,
       [opts.date, firm, dealerCodes['FFC-SWL'], parties.S002, products['SONA-U'], branches.SWL, users.admin, ffcBg]
     );
 

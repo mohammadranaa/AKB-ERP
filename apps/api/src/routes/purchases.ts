@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { requirePerm } from '../auth.js';
+import type { Db } from '../db.js';
 import { many, maybeOne, one } from '../db.js';
 import { audit } from '../lib/audit.js';
 import { notFound, rule } from '../lib/errors.js';
@@ -33,10 +34,114 @@ const OrderInput = z.object({
   freightBy: z.enum(['company', 'akb']).default('company'),
   freightPerBag: AmountOrZero.default('0.00'),
   creditDays: CreditDays.default(0),
-  /** The BG, security cheque or DCF that backs the order, chosen by the finance head (answer 18). Empty = paid directly. */
+  /** How the order is paid for. Defaults to "bg" when a security is given, otherwise "cash". */
+  paymentMode: z.enum(['cash', 'cheque', 'facility', 'bg']).optional(),
+  /** The BG, security cheque or DCF that backs the order (payment mode "bg"). */
   securityId: z.number().int().nullish(),
+  /** The running, cash or DCF facility the bank pays the company from (payment mode "facility"). */
+  facilityId: z.number().int().nullish(),
+  /** Cheque or instrument number, when known. */
+  paymentRef: z.string().trim().max(60).nullish(),
+  /** Book it even though it is more than is free on the BG or facility (finance's reminders will flag it). */
+  allowOver: z.boolean().optional(),
   note: z.string().trim().max(500).nullish()
 });
+
+type Mode = 'cash' | 'cheque' | 'facility' | 'bg';
+const MODE_LABEL: Record<Mode, string> = { cash: 'cash', cheque: 'cheque', facility: 'bank facility', bg: 'bank guarantee' };
+
+/** The payment mode and its backing, checked: a BG or facility is required for those modes, and nothing else for cash or cheque. */
+function paymentOf(b: { paymentMode?: Mode; securityId?: number | null; facilityId?: number | null; paymentRef?: string | null }) {
+  const mode: Mode = b.paymentMode ?? (b.securityId ? 'bg' : 'cash');
+  if (mode === 'bg' && !b.securityId) throw rule('Choose the bank guarantee or security this order is booked against');
+  if (mode === 'facility' && !b.facilityId) throw rule('Choose the bank facility that pays for this order');
+  return {
+    mode,
+    securityId: mode === 'bg' ? b.securityId! : null,
+    facilityId: mode === 'facility' ? b.facilityId! : null,
+    paymentRef: b.paymentRef || null
+  };
+}
+
+/**
+ * What is still free on each BG / security of a company (and agency), and on each facility that can pay it:
+ * the amount, less what it carries now (used), less open orders booked on it and not yet invoiced or paid (committed).
+ */
+export async function backingOptions(c: Db, supplierId: number, firmId: number, excludeOrderId: number | null = null) {
+  const securities = await many<{ id: number; free: string }>(
+    c,
+    `select s.id, s.kind, s.bank_ref_no, s.company_ref_no, b.code as bank_code, s.amount, s.expiry_date, s.revolving,
+            s.credit_days, s.bg_charge_per_bag, sdc.code as dealer_code,
+            st.used, st.committed - coalesce(own.pending, 0) as committed,
+            (st.available - st.committed + coalesce(own.pending, 0))::numeric(18,2) as free
+       from securities s join security_status st on st.security_id = s.id left join banks b on b.id = s.bank_id
+       left join dealer_codes sdc on sdc.id = s.dealer_code_id
+       left join (select co.security_id, greatest(cs.order_value - cs.invoiced_amount, 0) as pending
+                    from company_orders co join company_order_status cs on cs.company_order_id = co.id
+                   where co.id = $3 and co.status = 'open') own on own.security_id = s.id
+      where s.supplier_id = $1 and s.firm_id = $2 and s.status = 'active'
+      order by s.expiry_date nulls last, s.id`,
+    [supplierId, firmId, excludeOrderId]
+  );
+  const facilities = await many<{ id: number; free: string }>(
+    c,
+    `select f.id, f.kind, f.title, b.code as bank_code, f.sanctioned_limit, f.expiry_date, fs.used,
+            coalesce(o.committed, 0)::numeric(18,2) as committed,
+            (f.sanctioned_limit - fs.used - coalesce(o.committed, 0))::numeric(18,2) as free
+       from bank_facilities f join facility_status fs on fs.facility_id = f.id join banks b on b.id = f.bank_id
+       left join (select co.facility_id, sum(greatest(cs.order_value - cs.paid, 0)) as committed
+                    from company_orders co join company_order_status cs on cs.company_order_id = co.id
+                   where co.status = 'open' and co.facility_id is not null and co.id is distinct from $2
+                   group by co.facility_id) o on o.facility_id = f.id
+      where f.firm_id = $1 and f.active and f.kind in ('rf','cf','dcf','other')
+      order by f.kind, f.id`,
+    [firmId, excludeOrderId]
+  );
+  return { securities, facilities };
+}
+
+/** The order must fit in what is free on the BG or facility it is booked against. */
+async function checkBacking(c: Db, pay: ReturnType<typeof paymentOf>, supplierId: number, firmId: number, value: bigint, orderId: number | null, allowOver = false) {
+  if (pay.mode !== 'bg' && pay.mode !== 'facility') return;
+  const opts = await backingOptions(c, supplierId, firmId, orderId);
+  const hit = pay.mode === 'bg' ? opts.securities.find((x) => x.id === pay.securityId) : opts.facilities.find((x) => x.id === pay.facilityId);
+  if (!hit) {
+    throw rule(pay.mode === 'bg' ? 'That BG or security is not active for this company and agency' : 'That facility is not active for this agency');
+  }
+  if (value > toPaisa(hit.free) && !allowOver) {
+    throw rule(`The order is Rs ${fromPaisa(value)} but only Rs ${fromPaisa(toPaisa(hit.free) > 0n ? toPaisa(hit.free) : 0n)} is free on that ${MODE_LABEL[pay.mode]}. Book fewer bags, use another one, or confirm booking over the limit.`);
+  }
+}
+
+/**
+ * Orders held at a company's plant or warehouse go into stock as soon as they are booked: an automatic goods
+ * receipt brings what has not been received yet. Returns the bags received.
+ */
+async function autoReceive(c: Db, orderId: number, userId: number, date: string): Promise<number> {
+  const o = await one<{ order_no: string; bags: number; product_id: number; location_id: number; kind: string; status: string; received_bags: number; supplier_id: number; company_order_no: string | null }>(
+    c,
+    `select o.order_no, o.bags, o.product_id, o.location_id, b.kind, o.status, st.received_bags, o.supplier_id, o.company_order_no
+       from company_orders o join branches b on b.id = o.location_id join company_order_status st on st.company_order_id = o.id
+      where o.id = $1`,
+    [orderId]
+  );
+  if (o.kind !== 'company_site' || o.status !== 'open') return 0;
+  const left = o.bags - o.received_bags;
+  if (left <= 0) return 0;
+  const gr = await one<{ id: string; gr_no: string }>(
+    c,
+    `insert into goods_receipts(gr_no, business_date, branch_id, supplier_id, company_order_ref, note, created_by, company_order_id, automatic)
+     values (next_doc_no('GR',$1),$1,$2,$3,$4,'Automatic: held at the company''s plant / warehouse',$5,$6,true) returning id, gr_no`,
+    [date, o.location_id, o.supplier_id, o.company_order_no ?? o.order_no, userId, orderId]
+  );
+  await c.query('insert into goods_receipt_lines(gr_id, product_id, bags_received) values ($1,$2,$3)', [gr.id, o.product_id, left]);
+  await c.query(
+    `insert into stock_movements(business_date, kind, product_id, branch_id, bags, ref_type, ref_id, note, created_by)
+     values ($1,'receipt',$2,$3,$4,'goods_receipt',$5,$6,$7)`,
+    [date, o.product_id, o.location_id, left, gr.gr_no, `${o.order_no} held at the company's plant`, userId]
+  );
+  return left;
+}
 
 const OrderUpdate = OrderInput.omit({ orderDate: true, dealerCodeId: true, productId: true });
 
@@ -83,8 +188,14 @@ const ORDER_LIST_SQL = `
          o.location_id, b.code as location_code, b.name_en as location_name, b.kind as location_kind,
          st.order_value, st.invoiced_bags, st.invoiced_amount, st.received_bags, st.paid, st.payable, st.due_date,
          u.full_name as created_by_name, o.firm_id, fi.code as firm_code,
-         o.security_id, sec.kind as security_kind, sec.bank_ref_no as security_ref, sb.code as security_bank
+         o.security_id, sec.kind as security_kind, sec.bank_ref_no as security_ref, sb.code as security_bank,
+         o.payment_mode, o.payment_ref, o.facility_id, fac.title as facility_title, fac.kind as facility_kind, fb.code as facility_bank,
+         coalesce(sold.bags_sold, 0) as bags_sold, coalesce(sold.sale_value, 0) as sale_value, coalesce(sold.invoices, 0) as sale_invoices,
+         exists (select 1 from goods_receipts g where g.company_order_id = o.id and g.automatic) as auto_received
     from company_orders o
+    left join bank_facilities fac on fac.id = o.facility_id
+    left join banks fb on fb.id = fac.bank_id
+    left join company_order_sales sold on sold.company_order_id = o.id
     join firms fi on fi.id = o.firm_id
     left join securities sec on sec.id = o.security_id
     left join banks sb on sb.id = sec.bank_id
@@ -207,7 +318,29 @@ export async function purchaseRoutes(app: FastifyInstance) {
           where a.company_order_id = $1 order by v.business_date, a.id`,
         [id]
       );
-      return { ...o, invoices, receipts, payments };
+      const sales = await many(
+        c,
+        `select si.id as invoice_id, si.invoice_no, si.invoice_date, d.dispatch_no, og.og_no, cu.name_en as customer_name, b.code as branch_code,
+                sum(x.bags)::int as bags, sum(x.bags * ol.rate)::numeric(18,2) as value
+           from dispatch_line_orders x join dispatch_lines dl on dl.id = x.dispatch_line_id join dispatches d on d.id = dl.dispatch_id
+           join og_lines ol on ol.id = dl.og_line_id join ogs og on og.id = d.og_id join parties cu on cu.id = og.customer_id
+           join branches b on b.id = d.branch_id left join sale_invoices si on si.dispatch_id = d.id
+          where x.company_order_id = $1
+          group by si.id, si.invoice_no, si.invoice_date, d.dispatch_no, og.og_no, cu.name_en, b.code
+          order by si.invoice_date, si.invoice_no`,
+        [id]
+      );
+      return { ...o, invoices, receipts, payments, sales };
+    });
+  });
+
+  // What a new order can be booked against: the company's BGs and securities, and the agency's facilities, with what is free on each.
+  app.get('/backing', { preHandler: requirePerm('purchase.create', 'purchase.read') }, async (req) => {
+    const q = z.object({ dealerCodeId: z.coerce.number().int(), orderId: z.coerce.number().int().optional() }).parse(req.query);
+    return app.read(req, async (c) => {
+      const dc = await maybeOne<{ supplier_id: number; firm_id: number }>(c, 'select supplier_id, firm_id from dealer_codes where id = $1', [q.dealerCodeId]);
+      if (!dc) throw notFound('Dealer code');
+      return backingOptions(c, dc.supplier_id, dc.firm_id, q.orderId ?? null);
     });
   });
 
@@ -219,18 +352,23 @@ export async function purchaseRoutes(app: FastifyInstance) {
         c, 'select supplier_id, active, code from dealer_codes where id = $1', [b.dealerCodeId]);
       if (!dc) throw notFound('Dealer code');
       if (!dc.active) throw rule(`Dealer code ${dc.code} is inactive`);
+      const pay = paymentOf(b);
+      const firm = await one<{ firm_id: number }>(c, 'select firm_id from dealer_codes where id = $1', [b.dealerCodeId]);
+      await checkBacking(c, pay, dc.supplier_id, firm.firm_id, BigInt(b.bags) * (toPaisa(b.rate) + toPaisa(b.bgChargePerBag)), null, b.allowOver);
       const r = await one<{ id: string; order_no: string }>(
         c,
         `insert into company_orders(order_no, company_order_no, order_date, firm_id, dealer_code_id, supplier_id, product_id,
-                                    location_id, bags, rate, bg_charge_per_bag, freight_by, freight_per_bag, credit_days, note, created_by, security_id)
-         select next_doc_no('PO',$1), $2, $1, dc.firm_id, dc.id, dc.supplier_id, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14
+                                    location_id, bags, rate, bg_charge_per_bag, freight_by, freight_per_bag, credit_days, note, created_by,
+                                    security_id, payment_mode, facility_id, payment_ref)
+         select next_doc_no('PO',$1), $2, $1, dc.firm_id, dc.id, dc.supplier_id, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17
            from dealer_codes dc where dc.id = $3
          returning id, order_no`,
         [date, b.companyOrderNo || null, b.dealerCodeId, b.productId, b.locationId, b.bags, b.rate, b.bgChargePerBag,
-          b.freightBy, b.freightPerBag, b.creditDays, b.note ?? null, req.user!.id, b.securityId ?? null]
+          b.freightBy, b.freightPerBag, b.creditDays, b.note ?? null, req.user!.id, pay.securityId, pay.mode, pay.facilityId, pay.paymentRef]
       );
-      await audit(c, req.user!.id, 'create', 'company_order', r.order_no, b);
-      return { id: r.id, orderNo: r.order_no };
+      const received = await autoReceive(c, Number(r.id), req.user!.id, date);
+      await audit(c, req.user!.id, 'create', 'company_order', r.order_no, { ...b, paymentMode: pay.mode, autoReceived: received });
+      return { id: r.id, orderNo: r.order_no, receivedBags: received };
     });
   });
 
@@ -238,21 +376,36 @@ export async function purchaseRoutes(app: FastifyInstance) {
     const { id } = z.object({ id: z.coerce.number().int() }).parse(req.params);
     const b = OrderUpdate.parse(req.body);
     return app.mutate(req, 'company-orders.update', async (c) => {
-      const before = await maybeOne<{ order_no: string; rate: string; bg_charge_per_bag: string }>(
+      const before = await maybeOne<{ order_no: string; rate: string; bg_charge_per_bag: string; supplier_id: number; firm_id: number; location_id: number; status: string }>(
         c, 'select * from company_orders where id = $1 for update', [id]);
       if (!before) throw notFound('Company order');
+      const pay = paymentOf(b);
+      await checkBacking(c, pay, before.supplier_id, before.firm_id, BigInt(b.bags) * (toPaisa(b.rate) + toPaisa(b.bgChargePerBag)), id, b.allowOver);
+      const got = await one<{ received_bags: number; auto: boolean }>(
+        c,
+        `select st.received_bags, exists (select 1 from goods_receipts g where g.company_order_id = $1 and g.automatic) as auto
+           from company_order_status st where st.company_order_id = $1`,
+        [id]
+      );
+      if (got.received_bags > 0 && b.locationId !== before.location_id) {
+        throw rule('Bags have already been received at the current location, so it can no longer change; move them with a stock transfer');
+      }
+      if (b.bags < got.received_bags) throw rule(`${got.received_bags} bags have already been received, so the order cannot be for fewer`);
       const inv = await one<{ n: number }>(c, 'select count(*)::int as n from live_company_invoices where company_order_id = $1', [id]);
       if (inv.n > 0 && (toPaisa(before.rate) !== toPaisa(b.rate) || toPaisa(before.bg_charge_per_bag) !== toPaisa(b.bgChargePerBag))) {
         throw rule('The company has invoiced this order, so the rate and BG charge can no longer change');
       }
       await c.query(
         `update company_orders set company_order_no=$2, location_id=$3, bags=$4, rate=$5, bg_charge_per_bag=$6,
-                freight_by=$7, freight_per_bag=$8, credit_days=$9, note=$10, security_id=$11 where id=$1`,
+                freight_by=$7, freight_per_bag=$8, credit_days=$9, note=$10, security_id=$11, payment_mode=$12, facility_id=$13, payment_ref=$14
+          where id=$1`,
         [id, b.companyOrderNo || null, b.locationId, b.bags, b.rate, b.bgChargePerBag, b.freightBy, b.freightPerBag, b.creditDays, b.note ?? null,
-          b.securityId ?? null]
+          pay.securityId, pay.mode, pay.facilityId, pay.paymentRef]
       );
-      await audit(c, req.user!.id, 'update', 'company_order', before.order_no, { before, after: b });
-      return { id };
+      // More bags on an order held at a company plant go into stock straight away.
+      const received = await autoReceive(c, id, req.user!.id, app.today());
+      await audit(c, req.user!.id, 'update', 'company_order', before.order_no, { before, after: b, autoReceived: received });
+      return { id, receivedBags: received };
     });
   });
 
@@ -275,10 +428,35 @@ export async function purchaseRoutes(app: FastifyInstance) {
       const o = await maybeOne<{ order_no: string; status: string }>(c, 'select order_no, status from company_orders where id = $1 for update', [id]);
       if (!o) throw notFound('Company order');
       if (o.status !== 'open') throw rule(`Order ${o.order_no} is already ${o.status}`);
-      const st = await one<{ invoiced_bags: number; received_bags: number; paid: string }>(
-        c, 'select invoiced_bags, received_bags, paid from company_order_status where company_order_id = $1', [id]);
-      if (st.invoiced_bags > 0 || st.received_bags > 0 || toPaisa(st.paid) !== 0n) {
+      const st = await one<{ invoiced_bags: number; received_bags: number; paid: string; manual_bags: number }>(
+        c,
+        `select st.invoiced_bags, st.received_bags, st.paid,
+                coalesce((select sum(l.bags_received) from goods_receipts g join goods_receipt_lines l on l.gr_id = g.id
+                           where g.company_order_id = $1 and not g.automatic), 0)::int as manual_bags
+           from company_order_status st where st.company_order_id = $1`,
+        [id]
+      );
+      if (st.invoiced_bags > 0 || st.manual_bags > 0 || toPaisa(st.paid) !== 0n) {
         throw rule('This order already has invoices, goods received or payments. Close it instead of cancelling.');
+      }
+      if (st.received_bags > 0) {
+        // Bags put into stock automatically at the company's plant come out again, if they have not been sold.
+        const ord = await one<{ product_id: number; location_id: number; order_no: string }>(c, 'select product_id, location_id, order_no from company_orders where id = $1', [id]);
+        const sold = await one<{ bags: number }>(c, 'select coalesce(sum(bags),0)::int as bags from dispatch_line_orders where company_order_id = $1', [id]);
+        const free = await one<{ bags: number }>(
+          c,
+          `select (coalesce((select bags from stock_on_hand where product_id = $1 and branch_id = $2), 0)
+                 - coalesce((select sum(bags) from stock_committed where product_id = $1 and branch_id = $2), 0))::int as bags`,
+          [ord.product_id, ord.location_id]
+        );
+        if (sold.bags > 0 || free.bags < st.received_bags) {
+          throw rule(`Bags from ${ord.order_no} have already been sold or promised on OGs. Close the order instead of cancelling.`);
+        }
+        await c.query(
+          `insert into stock_movements(business_date, kind, product_id, branch_id, bags, ref_type, ref_id, note, created_by)
+           values ($1,'adjustment',$2,$3,$4,'company_order_cancel',$5,$6,$7)`,
+          [app.today(), ord.product_id, ord.location_id, -st.received_bags, ord.order_no, `Order cancelled: ${reason}`, req.user!.id]
+        );
       }
       await c.query("update company_orders set status = 'cancelled', cancel_reason = $2 where id = $1", [id, reason]);
       await audit(c, req.user!.id, 'cancel', 'company_order', o.order_no, { reason });

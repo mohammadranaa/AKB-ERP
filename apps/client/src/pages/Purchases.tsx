@@ -69,7 +69,7 @@ export function CompanyOrders() {
                     <tr key={o.id} className="click" onClick={() => nav(`/purchases/orders/${o.id}`)} style={{ cursor: 'pointer' }}>
                       <td><Link to={`/purchases/orders/${o.id}`} onClick={(e) => e.stopPropagation()}>{o.order_no}</Link>{o.company_order_no && <div className="small muted">CO {o.company_order_no}</div>}</td>
                       <td>{d(o.order_date)}</td>
-                      <td>{o.supplier_name}<div className="small muted">{o.firm_code} · {o.dealer_title}{o.security_ref ? ` · on ${o.security_bank ?? ''} ${o.security_ref}` : ''}</div></td>
+                      <td>{o.supplier_name}<div className="small muted">{o.firm_code} · {o.dealer_title} · {PAY_MODE[o.payment_mode] ?? o.payment_mode}{o.security_ref ? ` ${o.security_bank ?? ''} ${o.security_ref}` : ''}{o.facility_title ? ` ${o.facility_bank} ${String(o.facility_kind).toUpperCase()}` : ''}</div></td>
                       <td>{o.product_name}</td>
                       <td className="small">{o.location_code}</td>
                       <td className="num">{bags(o.bags)}</td>
@@ -116,6 +116,10 @@ function addDays(date: string, n: number) {
   return x.toISOString().slice(0, 10);
 }
 
+type Mode = 'cash' | 'cheque' | 'facility' | 'bg';
+export const PAY_MODE: Record<string, string> = { cash: 'Cash', cheque: 'Cheque', facility: 'Bank facility', bg: 'Bank guarantee' };
+const SEC_KIND: Record<string, string> = { bg: 'BG', security_cheque: 'Security cheque', dcf: 'DCF', pledge: 'Pledge' };
+
 function OrderForm({ order, onClose, onSaved }: { order?: any; onClose: () => void; onSaved: (id: number) => void }) {
   const { me } = useSession();
   const toast = useToast();
@@ -137,15 +141,23 @@ function OrderForm({ order, onClose, onSaved }: { order?: any; onClose: () => vo
     freightPerBag: order && toP(order.freight_per_bag) ? order.freight_per_bag : '',
     creditDays: String(order?.credit_days ?? 30),
     securityId: order?.security_id ? String(order.security_id) : '',
+    paymentMode: (order?.payment_mode ?? 'bg') as Mode,
+    facilityId: order?.facility_id ? String(order.facility_id) : '',
+    paymentRef: order?.payment_ref ?? '',
     note: order?.note ?? ''
   });
+  const [allowOver, setAllowOver] = useState(false);
   const { can } = useSession();
   const dealer = (codes.data ?? []).find((c: any) => String(c.id) === (f.dealerCodeId || String(order?.dealer_code_id ?? '')));
-  const secs = useApi(
-    () => (dealer ? api.get(`/api/finance/securities${qs({ supplierId: dealer.supplier_id, firmId: dealer.firm_id })}`) : Promise.resolve([])),
-    [dealer?.supplier_id, dealer?.firm_id]
+  // The company's BGs and securities, and the agency's bank facilities, with what is still free on each.
+  const backing = useApi(
+    () => (dealer ? api.get(`/api/purchases/backing${qs({ dealerCodeId: dealer.id, orderId: order?.id })}`) : Promise.resolve({ securities: [], facilities: [] })),
+    [dealer?.id]
   );
-  const chosenSec = (secs.data ?? []).find((x: any) => String(x.id) === f.securityId);
+  const secs = { data: backing.data?.securities ?? [] };
+  const chosenSec = secs.data.find((x: any) => String(x.id) === f.securityId);
+  const chosenFac = (backing.data?.facilities ?? []).find((x: any) => String(x.id) === f.facilityId);
+  void can;
   const [err, setErr] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
   const s = (k: keyof typeof f) => (e: { target: { value: string } }) => setF({ ...f, [k]: e.target.value });
@@ -159,7 +171,9 @@ function OrderForm({ order, onClose, onSaved }: { order?: any; onClose: () => vo
   const others = activeProducts.filter((p: any) => !madeBy(p));
   const chosen = activeProducts.find((p: any) => String(p.id) === f.productId);
   const mismatch = !!company && !!chosen && !madeBy(chosen);
-  const ok = f.dealerCodeId && f.productId && f.locationId && Number(f.bags) > 0 && toP(f.rate) > 0n;
+  const ok = f.dealerCodeId && f.productId && f.locationId && Number(f.bags) > 0 && toP(f.rate) > 0n
+    && (f.paymentMode !== 'bg' || f.securityId) && (f.paymentMode !== 'facility' || f.facilityId);
+  const atPlant = (branches.data ?? []).find((b: any) => String(b.id) === f.locationId)?.kind === 'company_site';
   return (
     <Dialog title={order ? `Edit ${order.order_no}` : 'New company order'} onClose={onClose} wide>
       <div className="form-grid">
@@ -207,26 +221,73 @@ function OrderForm({ order, onClose, onSaved }: { order?: any; onClose: () => vo
         <Field label="Note"><input className="input" value={f.note} onChange={s('note')} /></Field>
       </div>
       {dealer && (
-        <div className="form-grid">
-          <Field label="Backed by" hint={can('finance.manage') ? 'The finance head chooses the BG, security cheque or DCF for this order' : 'Chosen by the finance head'}>
-            <select className="input" value={f.securityId} disabled={!can('finance.manage') && !can('purchase.create')} onChange={(e) => {
-              const sec = (secs.data ?? []).find((x: any) => String(x.id) === e.target.value);
-              setF({ ...f, securityId: e.target.value, creditDays: sec?.credit_days != null ? String(sec.credit_days) : f.creditDays,
-                bgChargePerBag: sec?.bg_charge_per_bag && !invoiced ? sec.bg_charge_per_bag : f.bgChargePerBag });
-            }}>
-              <option value="">Paid directly (no security)</option>
-              {(secs.data ?? []).map((x: any) => (
-                <option key={x.id} value={x.id}>{x.kind === 'bg' ? 'BG' : x.kind === 'security_cheque' ? 'Cheque' : x.kind.toUpperCase()} {x.bank_ref_no ?? `#${x.id}`}{x.bank_code ? ` · ${x.bank_code}` : ''}{x.dealer_code ? ` · ${x.dealer_code}` : ''} · available {rs(x.available, { keepZero: true })}</option>
-              ))}
-            </select>
-          </Field>
-          {chosenSec && <div className="small" style={{ alignSelf: 'end' }}>Available {rs(chosenSec.available, { keepZero: true })} · committed on open orders {rs(chosenSec.committed, { keepZero: true })}{chosenSec.expiry_date ? ` · expires ${d(chosenSec.expiry_date)}` : ''}</div>}
+        <div className="panel" style={{ padding: 12, margin: '10px 0' }}>
+          <div className="field" style={{ alignItems: 'flex-start' }}>
+            <span>How the order is paid for</span>
+            <Seg value={f.paymentMode} options={[['cash', 'Cash'], ['cheque', 'Cheque'], ['facility', 'Bank facility'], ['bg', 'Bank guarantee']]}
+              onChange={(v) => { setF({ ...f, paymentMode: v }); setAllowOver(false); }} />
+          </div>
+          <div className="form-grid" style={{ marginTop: 8 }}>
+            {f.paymentMode === 'bg' && (
+              <Field label="Booked against (BG or security)" hint="What is free = amount, less what it already carries, less other open orders on it">
+                <select className="input" value={f.securityId} onChange={(e) => {
+                  const sec = secs.data.find((x: any) => String(x.id) === e.target.value);
+                  setAllowOver(false);
+                  setF({ ...f, securityId: e.target.value, creditDays: sec?.credit_days != null ? String(sec.credit_days) : f.creditDays,
+                    bgChargePerBag: sec?.bg_charge_per_bag && !invoiced ? sec.bg_charge_per_bag : f.bgChargePerBag });
+                }}>
+                  <option value="">Choose…</option>
+                  {secs.data.map((x: any) => (
+                    <option key={x.id} value={x.id}>{SEC_KIND[x.kind] ?? x.kind} {x.bank_ref_no ?? `#${x.id}`}{x.bank_code ? ` · ${x.bank_code}` : ''}{x.dealer_code ? ` · ${x.dealer_code}` : ''} · free {rs(x.free, { keepZero: true })}</option>
+                  ))}
+                </select>
+              </Field>
+            )}
+            {f.paymentMode === 'bg' && !backing.loading && secs.data.length === 0 && <div className="note note-amber small">This company has no active BG or security for this agency. Finance adds them under Finance › BGs & securities.</div>}
+            {f.paymentMode === 'facility' && (
+              <Field label="Bank facility" hint="A running, cash or DCF facility that pays the company">
+                <select className="input" value={f.facilityId} onChange={(e) => { setAllowOver(false); setF({ ...f, facilityId: e.target.value }); }}>
+                  <option value="">Choose…</option>
+                  {(backing.data?.facilities ?? []).map((x: any) => (
+                    <option key={x.id} value={x.id}>{x.kind.toUpperCase()} · {x.bank_code} · {x.title} · free {rs(x.free, { keepZero: true })}</option>
+                  ))}
+                </select>
+              </Field>
+            )}
+            {(f.paymentMode === 'cheque' || f.paymentMode === 'cash') && (
+              <Field label={f.paymentMode === 'cheque' ? 'Cheque number (if known)' : 'Receipt or reference (optional)'}>
+                <input className="input" value={f.paymentRef} onChange={s('paymentRef')} />
+              </Field>
+            )}
+          </div>
+          {(() => {
+            const pick = f.paymentMode === 'bg' ? chosenSec : f.paymentMode === 'facility' ? chosenFac : null;
+            if (!pick) return null;
+            const free = toP(pick.free);
+            const after = free - value;
+            return (
+              <>
+                <div className="totals" style={{ marginTop: 8 }}>
+                  <div><span>{f.paymentMode === 'bg' ? 'Amount' : 'Sanctioned limit'}</span><strong>{rs(pick.amount ?? pick.sanctioned_limit, { keepZero: true })}</strong></div>
+                  <div><span>Already used</span><strong>{rs(pick.used, { keepZero: true })}</strong></div>
+                  <div><span>Booked on other open orders</span><strong>{rs(pick.committed, { keepZero: true })}</strong></div>
+                  <div><span>Free before this order</span><strong>{rs(pick.free, { keepZero: true })}</strong></div>
+                  <div><span>Free after this order</span><strong style={after < 0n ? { color: 'var(--red-tx)' } : undefined}>{rs(fromP(after), { keepZero: true })}</strong></div>
+                  {pick.expiry_date && <div><span>Expires</span><strong>{d(pick.expiry_date)}</strong></div>}
+                </div>
+                {after < 0n && (
+                  <label className="note note-amber small row" style={{ gap: 8 }}>
+                    <input type="checkbox" checked={allowOver} onChange={(e) => setAllowOver(e.target.checked)} />
+                    This order is {rs(fromP(-after))} more than is free. Book it anyway (finance's reminders will flag the dealer code).
+                  </label>
+                )}
+              </>
+            );
+          })()}
         </div>
       )}
-      {chosenSec && toP(chosenSec.available) - toP(chosenSec.committed) < value && !order && (
-        <div className="note note-amber small">This order is more than what is free on {chosenSec.bank_ref_no ?? 'this security'}. It is allowed, but the dealer code will be flagged when invoiced.</div>
-      )}
       {mismatch && <div className="note note-amber small">{chosen.name_en} is made by {chosen.manufacturer}, not by the company of this dealer code. Check the product.</div>}
+      {atPlant && <div className="note small">Held at the company's plant or warehouse: the bags go into stock there as soon as the order is booked. No goods receipt is needed.</div>}
       <div className="totals">
         <div><span>Order value (bags × (rate + BG charges))</span><strong>{rs(fromP(value), { keepZero: true })}</strong></div>
       </div>
@@ -241,7 +302,11 @@ function OrderForm({ order, onClose, onSaved }: { order?: any; onClose: () => vo
               companyOrderNo: f.companyOrderNo.trim() || null, productId: Number(f.productId), locationId: Number(f.locationId), bags: Number(f.bags),
               rate: fromP(toP(f.rate)), bgChargePerBag: fromP(toP(f.bgChargePerBag)), freightBy: f.freightBy,
               freightPerBag: f.freightBy === 'akb' ? fromP(toP(f.freightPerBag)) : '0.00', creditDays: Number(f.creditDays), note: f.note.trim() || null,
-              securityId: f.securityId ? Number(f.securityId) : null
+              paymentMode: f.paymentMode,
+              securityId: f.paymentMode === 'bg' && f.securityId ? Number(f.securityId) : null,
+              facilityId: f.paymentMode === 'facility' && f.facilityId ? Number(f.facilityId) : null,
+              paymentRef: f.paymentRef.trim() || null,
+              allowOver
             };
             if (order) {
               await api.put(`/api/purchases/orders/${order.id}`, body, key.key());
@@ -249,7 +314,7 @@ function OrderForm({ order, onClose, onSaved }: { order?: any; onClose: () => vo
               onSaved(Number(order.id));
             } else {
               const r = await api.post('/api/purchases/orders', { ...body, orderDate: f.orderDate, dealerCodeId: Number(f.dealerCodeId) }, key.key());
-              toast(`${r.orderNo} booked`);
+              toast(r.receivedBags ? `${r.orderNo} booked · ${bags(r.receivedBags)} bags are now in stock at the plant` : `${r.orderNo} booked`);
               onSaved(Number(r.id));
             }
             key.renew();
@@ -302,7 +367,11 @@ export function CompanyOrderDetail() {
             <div><div className="muted">Credit days</div>{x.credit_days || 'None'}</div>
             <div><div className="muted">Freight</div>{x.freight_by === 'akb' ? `AKB pays ${rs(x.freight_per_bag)} per bag` : 'Company pays'}</div>
             <div><div className="muted">Booked by</div>{x.created_by_name}</div>
-            <div><div className="muted">Backed by</div>{x.security_id ? <Link to={`/finance/securities/${x.security_id}`}>{x.security_kind === 'bg' ? 'BG' : x.security_kind === 'security_cheque' ? 'Security cheque' : String(x.security_kind).toUpperCase()} {x.security_ref ?? ''} {x.security_bank ?? ''}</Link> : 'Paid directly'}</div>
+            <div><div className="muted">Paid by</div>{PAY_MODE[x.payment_mode] ?? x.payment_mode}
+              {x.security_id && <> · <Link to={`/finance/securities/${x.security_id}`}>{SEC_KIND[x.security_kind] ?? x.security_kind} {x.security_ref ?? ''} {x.security_bank ?? ''}</Link></>}
+              {x.facility_id && <> · <Link to={`/finance/facilities/${x.facility_id}`}>{x.facility_bank} {String(x.facility_kind).toUpperCase()} · {x.facility_title}</Link></>}
+              {x.payment_ref && <> · {x.payment_ref}</>}</div>
+            <div><div className="muted">Sold from this order</div>{bags(x.bags_sold)} bags on {x.sale_invoices} sale invoice{x.sale_invoices === 1 ? '' : 's'}</div>
             {x.note && <div><div className="muted">Note</div>{x.note}</div>}
           </div>
         </Panel>
@@ -333,12 +402,28 @@ export function CompanyOrderDetail() {
           )}
         </Panel>
         <Panel title="Goods received" pad={false}>
+          {x.auto_received && <div className="note small" style={{ margin: 10 }}>Held at the company's plant or warehouse: the bags went into stock automatically when the order was booked.</div>}
           {!x.receipts.length ? <Empty>Nothing received yet. Distribution records it under Goods receipts, choosing this order.</Empty> : (
             <table className="t">
               <thead><tr><th>GR</th><th>Date</th><th>At</th><th>Truck</th><th className="num">Bags</th><th className="num">Short</th><th className="num">Damaged</th></tr></thead>
               <tbody>
                 {x.receipts.map((g: any) => (
                   <tr key={g.id}><td>{g.gr_no}</td><td>{d(g.business_date)}</td><td>{g.branch_code}</td><td>{g.truck_no ?? '—'}</td><td className="num">{bags(g.bags)}</td><td className="num">{g.short || '—'}</td><td className="num">{g.damaged || '—'}</td></tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </Panel>
+        <Panel title="Sale invoices from this order" pad={false}>
+          {!x.sales?.length ? <Empty>No bags from this order have been dispatched yet. Bags are taken from the oldest order at each location first.</Empty> : (
+            <table className="t">
+              <thead><tr><th>Invoice</th><th>Date</th><th>Party</th><th>OG</th><th>From</th><th className="num">Bags</th><th className="num">Value</th></tr></thead>
+              <tbody>
+                {x.sales.map((v: any) => (
+                  <tr key={`${v.invoice_id}-${v.dispatch_no}`}>
+                    <td>{v.invoice_id ? <Link to={`/sale-invoices/${v.invoice_id}`}>{v.invoice_no}</Link> : v.dispatch_no}</td><td>{d(v.invoice_date)}</td>
+                    <td>{v.customer_name}</td><td>{v.og_no}</td><td>{v.branch_code}</td><td className="num">{bags(v.bags)}</td><td className="num">{rs(v.value)}</td>
+                  </tr>
                 ))}
               </tbody>
             </table>

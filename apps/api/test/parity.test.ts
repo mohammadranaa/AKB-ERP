@@ -551,3 +551,23 @@ describe('company orders: payment mode, booking against a BG or facility, stock 
     expect(f.body.companyOrders.length).toBeGreaterThan(0);
   });
 });
+
+describe('OGs raised by the owner', () => {
+  it('are approved when submitted, even below the floor price, and a waiting one can be approved by its owner', async () => {
+    const body = { customerId: I.parties.C007, branchId: I.branches.MUL, terms: 'credit', creditDays: 30, lines: [{ productId: I.products['SONA-U'], bags: 5, rate: '4000' }] };
+    const mine = await owner('POST', '/api/ogs', body);
+    expect(mine.body.status).toBe('approved');
+    const d = await owner('GET', `/api/ogs/${mine.body.id}`);
+    expect(d.body.approval_reasons.length).toBe(1);
+    expect(d.body.decision_comment).toMatch(/raised it/);
+    // A sales officer's OG below the floor still waits for the owner.
+    const theirs = await sales2('POST', '/api/ogs', body);
+    expect(theirs.body.status).toBe('submitted');
+    expect((await owner('POST', `/api/ogs/${theirs.body.id}/decide`, { approve: true, comment: 'ok' })).status).toBe(200);
+    // An owner OG left waiting from before this rule can be decided by the owner.
+    const old = await owner('POST', '/api/ogs', { ...body, submit: false });
+    await ownerQuery("update ogs set status = 'submitted', og_no = next_doc_no('OG', business_date), submitted_at = now() where id = $1", [old.body.id]);
+    expect((await owner('POST', `/api/ogs/${old.body.id}/decide`, { approve: true, comment: 'Approving my own stuck OG' })).status).toBe(200);
+    expect((await sales2('POST', `/api/ogs/${old.body.id}/decide`, { approve: true, comment: 'x' })).status).toBe(403);
+  });
+});

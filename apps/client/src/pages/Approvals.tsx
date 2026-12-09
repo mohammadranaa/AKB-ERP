@@ -49,7 +49,7 @@ export function Approvals() {
                     <td className="num">{bags(o.bags)}</td>
                     <td className="num">{rs(o.total_value)}</td>
                     <td>{o.requested_by}<div className="small muted">{dt(o.submitted_at)}</div></td>
-                    <td>{actions(`/api/ogs/${o.id}/decide`, o.og_no, o.created_by === me!.id)}</td>
+                    <td>{actions(`/api/ogs/${o.id}/decide`, o.og_no, false)}</td>
                   </tr>
                 ))}
               </tbody>

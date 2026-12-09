@@ -66,10 +66,10 @@ describe('OG approval rules', () => {
     await expect(ownerQuery('update og_lines set bags = 1 where og_id = $1', [r.body.id])).rejects.toThrow(/cannot be changed/);
   });
 
-  it('an owner cannot approve their own OG', async () => {
+  it('an owner\'s own OG below the floor is approved by them when submitted (nobody else can approve OGs)', async () => {
     const r = await owner('POST', '/api/ogs', og({ customerId: I.parties.C004, lines: [{ productId: I.products['CAN'], bags: 10, rate: '100' }] }));
-    expect(r.body.status).toBe('submitted');
-    expect((await owner('POST', `/api/ogs/${r.body.id}/decide`, { approve: true, comment: 'mine' })).status).toBe(403);
+    expect(r.body.status).toBe('approved');
+    expect(r.body.checks.needsApproval).toBe(true);
   });
 
   it('flags bags sold ahead of stock as unpurchased without blocking', async () => {

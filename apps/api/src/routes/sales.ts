@@ -1,4 +1,4 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { can, requirePerm } from '../auth.js';
 import type { Db } from '../db.js';
@@ -334,23 +334,31 @@ export async function salesRoutes(app: FastifyInstance) {
     return { id, date, creditDays };
   }
 
-  async function submit(c: Db, id: string, b: OgInput, userId: number, date: string, creditDays: number) {
+  async function submit(c: Db, id: string, b: OgInput, user: NonNullable<FastifyRequest['user']>, date: string, creditDays: number) {
+    const userId = user.id;
     const checks = await computeChecks(c, b, id);
     const ogNo = (await one<{ n: string }>(c, "select next_doc_no('OG', $1) as n", [date])).n;
-    const autoApprove = !checks.needsApproval;
+    // Someone who may approve OGs (the owner) needs nobody else's approval for their own OG: booking it below
+    // the floor price is their decision, recorded against their name with the reasons.
+    const selfApprove = checks.needsApproval && can(user, 'og.approve');
+    const autoApprove = !checks.needsApproval || selfApprove;
     await c.query(
       `update ogs set og_no=$2, status=$3, submitted_at=now(), approval_reasons=$4, unpurchased_bags=$5,
               due_date=$6, decided_at = case when $3 = 'approved' then now() else null end,
-              decision_comment = case when $3 = 'approved' then 'Within limits: approved automatically' else null end
+              decided_by = $8,
+              decision_comment = case when $3 = 'approved' then $7 else null end
         where id=$1`,
       [id, ogNo, autoApprove ? 'approved' : 'submitted', checks.reasons, checks.unpurchasedBags,
-        b.terms === 'cbd' ? null : addDays(date, creditDays)]
+        b.terms === 'cbd' ? null : addDays(date, creditDays),
+        selfApprove ? 'Approved by the person who raised it (allowed to approve OGs)' : 'Within limits: approved automatically',
+        selfApprove ? userId : null]
     );
     for (const t of checks.taxes) {
       await c.query('insert into og_taxes(og_id, tax_code, rate) values ($1,$2,$3)', [id, t.code, t.rate]);
     }
     await audit(c, userId, 'submit', 'og', id, { ogNo, total: checks.totalValue, tax: checks.taxValue, reasons: checks.reasons, unpurchased: checks.unpurchasedBags });
-    if (autoApprove) await audit(c, null, 'auto_approve', 'og', id, { ogNo });
+    if (selfApprove) await audit(c, userId, 'approve', 'og', id, { ogNo, reasons: checks.reasons, self: true });
+    else if (autoApprove) await audit(c, null, 'auto_approve', 'og', id, { ogNo });
     return { id, ogNo, status: autoApprove ? 'approved' : 'submitted', checks };
   }
 
@@ -362,7 +370,7 @@ export async function salesRoutes(app: FastifyInstance) {
       const saved = await saveOg(c, b, req.user!.id, null);
       await audit(c, req.user!.id, 'create', 'og', saved.id, { customerId: b.customerId, lines: b.lines.length });
       if (!b.submit) return { id: saved.id, status: 'draft' };
-      return submit(c, saved.id, b, req.user!.id, saved.date, saved.creditDays);
+      return submit(c, saved.id, b, req.user!, saved.date, saved.creditDays);
     });
   });
 
@@ -376,7 +384,7 @@ export async function salesRoutes(app: FastifyInstance) {
       const saved = await saveOg(c, b, req.user!.id, id);
       await audit(c, req.user!.id, 'update', 'og', id);
       if (!b.submit) return { id, status: 'draft' };
-      return submit(c, id, b, req.user!.id, saved.date, saved.creditDays);
+      return submit(c, id, b, req.user!, saved.date, saved.creditDays);
     });
   });
 
@@ -391,7 +399,8 @@ export async function salesRoutes(app: FastifyInstance) {
       );
       if (!og) throw notFound('OG');
       if (og.status !== 'submitted') throw rule('This OG is not waiting for approval');
-      if (og.created_by === req.user!.id) throw forbidden('You cannot approve an OG you created');
+      // Only people who may approve OGs get here, and their own OGs are approved when submitted; an OG they raised
+      // before that rule (still waiting) is theirs to decide.
       await c.query("update ogs set status=$2, decided_by=$3, decided_at=now(), decision_comment=$4 where id=$1", [
         id,
         b.approve ? 'approved' : 'rejected',

@@ -25,7 +25,6 @@ On each deploy, `vercel-build` applies new migrations (creating `akb_app` if mis
 | `DATABASE_URL`, `DATABASE_URL_UNPOOLED` | Added automatically when Neon is connected. Never paste these anywhere. |
 | `DB_SET_ROLE` | `akb_app` |
 | `TRIAL_MODE` | `true` (banner on every screen, owner/admin reset button, demo data) |
-| `TRIAL_PASSWORD` | The password every trial user starts with (share it with the AKB team privately) |
 | `REQUIRE_TOTP` | `false` for the trial (authenticator codes optional) |
 | `TRUST_PROXY` | `true` |
 | `TIMEZONE` | `Asia/Karachi` |
@@ -37,7 +36,15 @@ On each deploy, `vercel-build` applies new migrations (creating `akb_app` if mis
 2. Create project `akb-erp-api` from the GitHub repo, root directory `apps/api`, framework Fastify. Connect the Neon database to it. Add the variables above. Deploy.
 3. In `apps/client/vercel.json`, the `/api` rewrite points at the API project's address (`akb-erp-api.vercel.app`); change it if the API project is renamed.
 4. Create project `akb-erp` from the same repo, root directory `apps/client`, framework Vite. Deploy.
-5. Open the screens' address, sign in as `owner` with the trial password, and check the yellow trial banner is showing.
+5. Open the screens' address and sign in as `owner` / `owner12345678`.
+
+## Practice passwords
+
+On the practice system the demo users sign in with their role's name and `12345678` (owners' request, 9 Dec 2026):
+`owner12345678`, `admin12345678`, `accounts12345678` (accounts, accounts2), `sales12345678` (sales1, sales2),
+`procure12345678`, `dist12345678`, `finance12345678`, `auditor12345678`. They are set when the practice data is
+loaded, and once on an existing practice system at the next deploy. Users the team creates keep their own passwords.
+These easy passwords are only for the made-up data; the real server never uses them.
 
 Every push to `main` redeploys both projects.
 

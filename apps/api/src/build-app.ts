@@ -23,6 +23,7 @@ import { adminRoutes } from './routes/admin.js';
 import { approvalRoutes } from './routes/approvals.js';
 import { trialRoutes } from './routes/trial.js';
 import { taxRoutes } from './routes/taxes.js';
+import { productRoutes } from './routes/products.js';
 import { authorityRoutes } from './routes/authority.js';
 import { reportRoutes } from './routes/reports.js';
 
@@ -151,6 +152,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   await app.register(voucherRoutes, { prefix: '/api' });
   await app.register(moneyRoutes, { prefix: '/api' });
   await app.register(taxRoutes, { prefix: '/api' });
+  await app.register(productRoutes, { prefix: '/api' });
   await app.register(authorityRoutes, { prefix: '/api' });
   await app.register(reportRoutes, { prefix: '/api/reports' });
   await app.register(purchaseRoutes, { prefix: '/api/purchases' });

@@ -571,3 +571,68 @@ describe('OGs raised by the owner', () => {
     expect((await sales2('POST', `/api/ogs/${old.body.id}/decide`, { approve: true, comment: 'x' })).status).toBe(403);
   });
 });
+
+describe('products tab and base prices', () => {
+  it('anyone can add a product; only the owner sets its base price, which new OGs start from', async () => {
+    const add = await sales2('POST', '/api/products/add', { nameEn: 'Zarkhez Potash', nameUr: 'زرخیز پوٹاش', manufacturer: 'Zarkhez', nutrient: 'K', bagKg: 50 });
+    expect(add.status).toBe(200);
+    expect(add.body.code).toBe('ZARKHEZ-POTASH');
+    expect((await dist('POST', '/api/products/add', { nameEn: 'Zarkhez Potash', manufacturer: 'Zarkhez' })).status).toBe(422); // already there
+    expect((await auditor('POST', '/api/products/add', { nameEn: 'Something', manufacturer: 'X Co' })).status).toBe(403);
+    const list = await sales2('GET', '/api/products/list');
+    const p0 = list.body.find((p: any) => p.code === 'ZARKHEZ-POTASH');
+    expect(p0.floor_price).toBeNull();
+    expect(p0.added_by).toBeTruthy();
+    // Base price: owner only.
+    expect((await sales2('PUT', `/api/products/${add.body.id}/base-price`, { basePrice: '7000' })).status).toBe(403);
+    expect((await accounts('GET', '/api/products/prices')).status).toBe(403);
+    expect((await owner('PUT', `/api/products/${add.body.id}/base-price`, { basePrice: '7000' })).status).toBe(200);
+    const prices = await owner('GET', '/api/products/prices');
+    const row = prices.body.find((p: any) => p.id === add.body.id);
+    expect(row.floor_price).toBe('7000.00');
+    expect(row.price_changed_by).toBe('Demo Owner');
+    // Below the base price an OG waits for the owner.
+    const og = await sales2('POST', '/api/ogs/preview', {
+      customerId: I.parties.C006, branchId: I.branches.MUL, terms: 'credit', creditDays: 30, lines: [{ productId: add.body.id, bags: 1, rate: '6900' }] });
+    expect(og.body.needsApproval).toBe(true);
+  });
+});
+
+describe('practice passwords', () => {
+  it('are the role name and 12345678, set once on a practice system for the demo users only', async () => {
+    const { practicePassword } = await import('../src/cli/seed.js');
+    expect(['owner', 'sales1', 'sales2', 'accounts2', 'dist'].map(practicePassword))
+      .toEqual(['owner12345678', 'sales12345678', 'sales12345678', 'accounts12345678', 'dist12345678']);
+    const { default: pg } = await import('pg');
+    const { OWNER_URL } = await import('./env.js');
+    const { applyPracticePasswords } = await import('../src/cli/trial.js');
+    const { checkPassword } = await import('../src/auth.js');
+    const c = new pg.Client({ connectionString: OWNER_URL });
+    await c.connect();
+    const was = process.env.TRIAL_MODE;
+    try {
+      await c.query('begin');
+      await c.query("insert into users(username, full_name, role_code, password_hash, must_change_pw) select 'team1', 'Team member', 'sales', password_hash, false from users where username = 'sales1'");
+      process.env.TRIAL_MODE = 'false';
+      await applyPracticePasswords(c, () => {});
+      const before = (await c.query("select password_hash from users where username = 'sales1'")).rows[0].password_hash;
+      expect(await checkPassword(before, 'sales12345678')).toBe(false); // not on a real system
+      process.env.TRIAL_MODE = 'true';
+      await applyPracticePasswords(c, () => {});
+      const rows = (await c.query("select username, password_hash from users where username in ('sales1','accounts2','owner','team1')")).rows;
+      const pw = Object.fromEntries(rows.map((r: any) => [r.username, r.password_hash]));
+      expect(await checkPassword(pw.sales1, 'sales12345678')).toBe(true);
+      expect(await checkPassword(pw.accounts2, 'accounts12345678')).toBe(true);
+      expect(await checkPassword(pw.owner, 'owner12345678')).toBe(true);
+      expect(await checkPassword(pw.team1, 'sales12345678')).toBe(false); // the team's own users keep theirs
+      // Only once: a password changed afterwards is not reset on the next deploy.
+      await c.query("update users set password_hash = 'x' where username = 'owner'");
+      await applyPracticePasswords(c, () => {});
+      expect((await c.query("select password_hash from users where username = 'owner'")).rows[0].password_hash).toBe('x');
+    } finally {
+      process.env.TRIAL_MODE = was;
+      await c.query('rollback');
+      await c.end();
+    }
+  });
+});

@@ -22,7 +22,13 @@ export const DEMO_USERS = [
   { username: 'admin', fullName: 'Demo Admin', role: 'admin' }
 ] as const;
 
-export async function seed(url: string, opts: { date: string; log?: (s: string) => void; password?: string; practice?: boolean } = { date: '2026-10-01' }) {
+/**
+ * Practice system only: easy passwords the owners asked for (8 Dec 2026), the role's name and 12345678,
+ * e.g. sales1 and sales2 -> sales12345678, accounts2 -> accounts12345678. Never for real data.
+ */
+export const practicePassword = (username: string) => `${username.replace(/\d+$/, '')}12345678`;
+
+export async function seed(url: string, opts: { date: string; log?: (s: string) => void; password?: string; practice?: boolean; practicePasswords?: boolean } = { date: '2026-10-01' }) {
   const log = opts.log ?? console.log;
   if (process.env.NODE_ENV === 'production' && process.env.TRIAL_MODE !== 'true') throw new Error('Refusing to load demo data in production');
   const c = new pg.Client({ connectionString: url });
@@ -47,9 +53,10 @@ export async function seed(url: string, opts: { date: string; log?: (s: string) 
       branches[code] = (await c.query('insert into branches(firm_id, code, name_en, name_ur, kind) values ($1,$2,$3,$4,$5) returning id', [firm, code, en, ur, kind])).rows[0].id;
     }
 
-    const pw = await hashPassword(opts.password ?? DEMO_PASSWORD);
+    const pwShared = await hashPassword(opts.password ?? DEMO_PASSWORD);
     const users: Record<string, number> = {};
     for (const u of DEMO_USERS) {
+      const pw = opts.practicePasswords ? await hashPassword(practicePassword(u.username)) : pwShared;
       users[u.username] = (
         await c.query(
           'insert into users(username, full_name, role_code, password_hash, must_change_pw) values ($1,$2,$3,$4,false) returning id',
@@ -274,7 +281,7 @@ export async function seed(url: string, opts: { date: string; log?: (s: string) 
       log(`Added ${p.ogs.length} practice OGs and ${p.companyOrders.length} practice company orders`);
     }
     await c.query('commit');
-    log(`Seeded demo data. Sign in as owner / ${opts.password ? '(the trial password)' : DEMO_PASSWORD} (other users: ${DEMO_USERS.map((u) => u.username).join(', ')})`);
+    log(`Seeded demo data. Sign in as owner / ${opts.practicePasswords ? practicePassword('owner') : opts.password ? '(the trial password)' : DEMO_PASSWORD} (other users: ${DEMO_USERS.map((u) => u.username).join(', ')})`);
     return { firm, branches, users, products, parties, banks };
   } catch (err) {
     await c.query('rollback').catch(() => undefined);
@@ -295,7 +302,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     process.exit(1);
   }
   const date = process.env.SEED_DATE ?? new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Karachi' }).format(new Date());
-  seed(url, { date, practice: true }).catch((e) => {
+  seed(url, { date, practice: true, practicePasswords: true }).catch((e) => {
     console.error(e.message);
     process.exit(1);
   });

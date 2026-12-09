@@ -4,7 +4,8 @@
 import pg from 'pg';
 import { loadDotEnv } from '../env-file.js';
 import { migrate, ownerUrl } from './migrate.js';
-import { seed } from './seed.js';
+import { DEMO_USERS, practicePassword, seed } from './seed.js';
+import { hashPassword } from '../auth.js';
 
 loadDotEnv();
 
@@ -23,12 +24,31 @@ export async function trialInit(url: string, log = console.log) {
     const n = (await c.query('select count(*)::int as n from users')).rows[0].n as number;
     if (n > 0) {
       log(`trial data present (${n} users); leaving it`);
+      await applyPracticePasswords(c, log);
       return;
     }
   } finally {
     await c.end();
   }
-  await seed(url, { date: today(), log, password: process.env.TRIAL_PASSWORD || undefined, practice: true });
+  await seed(url, { date: today(), log, practice: true, practicePasswords: true });
+}
+
+/**
+ * Once per practice system: give the demo users the easy practice passwords (role name + 12345678) and unlock them.
+ * Only the demo usernames are touched; accounts the team made themselves keep their own passwords.
+ */
+export async function applyPracticePasswords(c: pg.Client, log = console.log) {
+  if (process.env.TRIAL_MODE !== 'true') return;
+  const done = await c.query("select 1 from audit_log where action = 'practice_passwords_v1' limit 1");
+  if (done.rowCount) return;
+  for (const u of DEMO_USERS) {
+    await c.query(
+      'update users set password_hash = $2, failed_logins = 0, locked_until = null, must_change_pw = false where username = $1',
+      [u.username, await hashPassword(practicePassword(u.username))]
+    );
+  }
+  await c.query("insert into audit_log(user_id, action, entity, entity_id, detail) values (null, 'practice_passwords_v1', 'database', null, '{}')");
+  log('practice passwords set for the demo users (role name + 12345678)');
 }
 
 /** Drop every table and start again from demo data. */

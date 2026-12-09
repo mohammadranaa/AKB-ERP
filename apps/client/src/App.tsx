@@ -27,6 +27,7 @@ import { AuthorityLetters, AuthorityLetter } from './pages/Authority';
 import { ChequeBooks, ChequeBookDetail, FundTransfers, TaxRates, VoucherRemarks, YearClose } from './pages/Money';
 import { Report, ReportsHome } from './pages/Reports';
 import { SaleInvoice, SaleInvoices } from './pages/SaleInvoices';
+import { ProductPrices, Products } from './pages/Products';
 import { Vouchers, NewVoucherPage, VoucherDetail, OpeningVoucher } from './pages/Vouchers';
 import { ChartOfAccounts } from './pages/ChartOfAccounts';
 import { SalesTeam, RepPerformance, EmployeeActivity, EmployeeActivityDetail } from './pages/Team';
@@ -55,6 +56,10 @@ function useNav(): { group: string; items: NavItem[] }[] {
       { to: '/ogs/new', label: 'New OG', perms: ['og.create'] },
       ...(can('money.read') ? [{ to: '/sale-invoices', label: 'Sale invoices', perms: ['og.read', 'og.read.own'] }] : []),
       { to: '/customers', label: can('og.read') ? 'Customers' : 'My customers', perms: ['money.read'] }
+    ] },
+    { group: 'Products', items: [
+      { to: '/products', label: 'Products', perms: ['masters.read', 'products.add'] },
+      { to: '/products/prices', label: 'Product prices', perms: ['price.floor'] }
     ] },
     { group: 'Team', items: [
       { to: '/team', label: can('team.read') ? 'Sales team' : 'My performance', perms: ['team.read', 'og.read.own'] },
@@ -347,6 +352,8 @@ export function App() {
           <Route path="/sale-invoices" element={<Guard perms={['og.read', 'og.read.own']}><SaleInvoices /></Guard>} />
           <Route path="/sale-invoices/:id" element={<Guard perms={['og.read', 'og.read.own', 'dispatch.create']}><SaleInvoice /></Guard>} />
           <Route path="/finance/bg-slabs" element={<Guard perms={['finance.read']}><BgSlabs /></Guard>} />
+          <Route path="/products" element={<Guard perms={['masters.read', 'products.add']}><Products /></Guard>} />
+          <Route path="/products/prices" element={<Guard perms={['price.floor']}><ProductPrices /></Guard>} />
           <Route path="*" element={<div className="note">Page not found.</div>} />
         </Routes>
       </Shell>

@@ -55,4 +55,4 @@ fi
 
 say "Done."
 echo "Start the system any time with:   ./tools/start.sh"
-echo "Then open http://localhost:5173  (demo sign-in: owner / Demo-Pass-2026)"
+echo "Then open http://localhost:5173  (demo sign-in: owner / owner12345678)"

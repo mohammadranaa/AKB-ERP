@@ -18,7 +18,7 @@ docker compose up -d --build
 docker compose exec api node dist/src/cli/seed.js   # optional: demo data
 ```
 
-Open http://localhost:8080 and sign in as `owner` / `Demo-Pass-2026`.
+Open http://localhost:8080 and sign in as `owner` / `owner12345678`.
 
 **Option B, no Docker (Homebrew)**
 
@@ -35,7 +35,7 @@ Open http://localhost:5173. To use it from phones on the same Wi-Fi, start with 
 
 ## Demo users
 
-All use the password `Demo-Pass-2026`: `owner`, `accounts`, `accounts2`, `sales1`, `sales2`, `dist`, `procure`, `finance`, `auditor`, `admin`. Demo data is refused when `NODE_ENV=production`.
+Each uses its name without the number, followed by `12345678` (e.g. `owner12345678`, `sales12345678` for sales1 and sales2): `owner`, `accounts`, `accounts2`, `sales1`, `sales2`, `dist`, `procure`, `finance`, `auditor`, `admin`. Demo data is refused when `NODE_ENV=production`.
 
 ## Trial on Vercel (practice data only)
 

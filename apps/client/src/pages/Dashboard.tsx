@@ -6,6 +6,7 @@ import { useSession } from '../lib/session';
 import { ErrorBox, Kpi, Loading, PageHead, Panel, useApi } from '../components/ui';
 
 const num = (v: string | null) => (v === null || v === undefined || Number(v) === 0 ? '—' : Number(v).toLocaleString('en-IN', { maximumFractionDigits: 1 }));
+const PERIOD_LABEL: Record<string, string> = { today: 'Today vs yesterday', week: 'This week vs last week', month: 'This month vs last month', year: 'This year (July–June) vs last year' };
 const t = (v: string | null) => `${num(v) === '—' ? '0' : num(v)} t`;
 
 export function Dashboard() {
@@ -42,6 +43,54 @@ export function Dashboard() {
           ? <Kpi label="Gross profit" value="By product" sub="sales against the average purchase cost" to="/reports/gross-profit" />
           : <Kpi label="BGs expiring this week" value={rsShort(x.tonnage.bgDueWeek.amount)} sub={`${x.tonnage.bgDueWeek.count} guarantees`} warn={x.tonnage.bgDueWeek.count > 0} />}
       </div>
+
+      {x.periods && (
+        <Panel title="Sales against the same stretch before" pad={false}>
+          <table className="t">
+            <thead><tr><th>Period</th><th className="num">Net sales</th><th className="num">Before</th><th className="num">Change</th><th className="num">Bags</th><th className="num">Bags before</th><th className="num">Collected</th><th className="num">Collected before</th></tr></thead>
+            <tbody>{x.periods.map((p: any) => {
+              const cur = Number(p.value), prev = Number(p.prevValue);
+              const ch = prev ? Math.round(((cur - prev) / Math.abs(prev)) * 1000) / 10 : null;
+              return (
+                <tr key={p.period}>
+                  <td>{PERIOD_LABEL[p.period]}</td>
+                  <td className="num">{rsShort(p.value)}</td><td className="num muted">{rsShort(p.prevValue)}</td>
+                  <td className="num" style={ch === null ? undefined : { color: ch >= 0 ? 'var(--green-tx, #1a7f37)' : 'var(--red-tx)' }}>{ch === null ? '—' : `${ch >= 0 ? '+' : ''}${ch}%`}</td>
+                  <td className="num">{bags(p.bags)}</td><td className="num muted">{bags(p.prevBags)}</td>
+                  <td className="num">{rsShort(p.collected)}</td><td className="num muted">{rsShort(p.prevCollected)}</td>
+                </tr>
+              );
+            })}</tbody>
+          </table>
+        </Panel>
+      )}
+
+      <div className="grid4" style={{ margin: '20px 0' }}>
+        {x.chequesInHand && <Kpi label="Cheques in hand" value={rsShort(x.chequesInHand.amount)} sub={`${x.chequesInHand.count} not yet cleared · security ${rsShort(x.chequesInHand.securityAmount)}`} to={can('receipt.read') ? '/cheques' : undefined} />}
+        {x.cashInTransit && <Kpi label="Cash in transit to bank" value={rsShort(x.cashInTransit.amount)} sub={`${x.cashInTransit.count} deposit(s) not confirmed`} warn={x.cashInTransit.count > 0} to={can('voucher.create') ? '/cash-deposits' : undefined} />}
+        {x.fbr && x.fbr.mode !== 'off' && <Kpi label="FBR: not yet reported" value={String(x.fbr.unsent)} sub={x.fbr.mode === 'practice' ? 'practice mode' : 'sale invoices'} warn={x.fbr.unsent > 0} to={can('fbr.read') ? '/fbr' : undefined} />}
+        {can('ledger.read') && <Kpi label="Books health" value="Check" sub="sub-ledgers against the general ledger" to="/reports/books-health" />}
+      </div>
+
+      {(x.topProducts?.length > 0 || x.lowStock?.length > 0) && (
+        <div className="grid2" style={{ marginBottom: 20 }}>
+          <Panel title="Top 5 products this month" pad={false}>
+            {!x.topProducts.length ? <div className="small muted" style={{ padding: 12 }}>No dispatches this month.</div> : (
+              <table className="t"><tbody>{x.topProducts.map((p: any, i: number) => (
+                <tr key={p.id}><td>{i + 1}. {p.name_en}</td><td className="num">{bags(p.bags)} bags</td><td className="num">{rsShort(p.value)}</td></tr>
+              ))}</tbody></table>
+            )}
+          </Panel>
+          <Panel title="Running low (under 7 days of sales)" pad={false}>
+            {!x.lowStock.length ? <div className="small muted" style={{ padding: 12 }}>Nothing running low.</div> : (
+              <table className="t"><thead><tr><th>Product</th><th className="num">On hand</th><th className="num">Sold a day</th><th className="num">Days left</th></tr></thead>
+                <tbody>{x.lowStock.map((p: any) => (
+                  <tr key={p.id}><td>{p.name_en}</td><td className="num">{bags(p.on_hand)}</td><td className="num">{Number(p.per_day)}</td><td className="num" style={{ color: 'var(--red-tx)' }}>{p.days_left ?? 0}</td></tr>
+                ))}</tbody></table>
+            )}
+          </Panel>
+        </div>
+      )}
 
       <div className="grid4" style={{ marginBottom: 20 }}>
         <Kpi label="Booked today" value={t(x.tonnage.booked.todayTons)} sub={`${rsShort(x.tonnage.booked.todayValue)} on approved OGs`} to="/ogs" />

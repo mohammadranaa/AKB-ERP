@@ -2,6 +2,7 @@
 // aging (with markup, EduSoft's "Kibor" report), profit and loss, balance sheet, cash and bank statement,
 // BG usage and orders by BG, empty company orders and pending lifting, purchase / sales / tax registers,
 // stock valuation and gross profit.
+import ExcelJS from 'exceljs';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { requirePerm } from '../auth.js';
@@ -504,5 +505,120 @@ export async function reportRoutes(app: FastifyInstance) {
       });
       return { from: q.from, to: q.to, rows: out, totals: { sales: fromPaisa(sales), cost: fromPaisa(cost), grossProfit: fromPaisa(sales - cost) } };
     });
+  });
+
+  // Books health (ZaraiPOS parity): each sub-ledger agrees with its control account in the general ledger,
+  // nothing is half-posted, and nothing is stuck.
+  app.get('/books-health', { preHandler: requirePerm('reports.read', 'ledger.read') }, async (req) =>
+    app.read(req, async (c) => {
+      const today = app.today();
+      const checks: { key: string; title: string; ok: boolean; detail: string; link?: string }[] = [];
+      const add = (key: string, title: string, ok: boolean, detail: string, link?: string) => checks.push({ key, title, ok, detail, link });
+      const rs = (v: string | bigint) => `Rs ${fromPaisa(typeof v === 'bigint' ? v : toPaisa(v)).replace(/\B(?=(\d{3})+(?!\d))/g, ',')}`;
+
+      const tb = await one<{ d: string; cr: string }>(c, 'select coalesce(sum(debit),0) as d, coalesce(sum(credit),0) as cr from posted_lines');
+      const diff = toPaisa(tb.d) - toPaisa(tb.cr);
+      add('trial_balance', 'Debits equal credits', diff === 0n, diff === 0n ? `Both ${rs(tb.d)}` : `Out by ${rs(diff)}`, '/ledger/trial-balance');
+
+      for (const [key, control, label, link] of [
+        ['receivables', 'receivable', 'Customer balances agree with trade receivables', '/customers'],
+        ['payables', 'payable', 'Company balances agree with trade payables', '/purchases/companies']
+      ] as const) {
+        const r = await one<{ total: string; by_party: string; no_party: string; n: string }>(
+          c,
+          `select coalesce(sum(pl.debit - pl.credit),0) as total,
+                  coalesce(sum(pl.debit - pl.credit) filter (where pl.party_id is not null),0) as by_party,
+                  coalesce(sum(pl.debit - pl.credit) filter (where pl.party_id is null),0) as no_party,
+                  count(*) filter (where pl.party_id is null) as n
+             from posted_lines pl join accounts a on a.id = pl.account_id where a.control = $1`,
+          [control]
+        );
+        const ok = toPaisa(r.no_party) === 0n && Number(r.n) === 0;
+        const shown = control === 'payable' ? -toPaisa(r.total) : toPaisa(r.total); // payables are credit balances
+        add(key, label, ok, ok ? `Control ${rs(shown)} = sum of parties` : `${r.n} line(s) without a party, ${rs(r.no_party)}`, link);
+      }
+
+      const transit = await one<{ gl: string; open: string }>(
+        c,
+        `select coalesce((select sum(pl.debit - pl.credit) from posted_lines pl join accounts a on a.id = pl.account_id where a.code = '1150'),0) as gl,
+                coalesce((select sum(amount) from cash_deposits where status = 'in_transit'),0) as open`
+      );
+      add('cash_in_transit', 'Cash in transit agrees with deposits not yet confirmed', toPaisa(transit.gl) === toPaisa(transit.open),
+        `Ledger ${rs(transit.gl)}, open deposits ${rs(transit.open)}`, '/cash-deposits');
+
+      const dispatches = await one<{ n: string }>(c, 'select count(*) as n from dispatches where journal_entry_id is null');
+      add('dispatches_posted', 'Every dispatch is in the books', Number(dispatches.n) === 0, Number(dispatches.n) === 0 ? 'All posted' : `${dispatches.n} dispatch(es) with no voucher`, '/dispatch');
+
+      const receipts = await one<{ n: string }>(
+        c, `select count(*) as n from receipts r join journal_entries e on e.id = r.journal_entry_id where r.status = 'posted' and e.reversed_by is not null`);
+      add('receipts', 'Receipts and their vouchers agree', Number(receipts.n) === 0, Number(receipts.n) === 0 ? 'All agree' : `${receipts.n} receipt(s) whose voucher was reversed`, '/receipts');
+
+      const cheques = await one<{ n: string }>(c, "select count(*) as n from customer_cheques where status = 'cleared' and receipt_id is null");
+      add('cheques', 'Every cleared cheque has its receipt', Number(cheques.n) === 0, Number(cheques.n) === 0 ? 'All agree' : `${cheques.n} cleared cheque(s) with no receipt`, '/cheques');
+
+      const pending = await one<{ drafts: string; approval: string }>(
+        c, "select count(*) filter (where status = 'draft') as drafts, count(*) filter (where status = 'pending_approval') as approval from journal_entries");
+      add('unposted', 'No journal is waiting', Number(pending.drafts) + Number(pending.approval) === 0,
+        `${pending.drafts} draft(s), ${pending.approval} waiting for approval`, '/approvals');
+
+      const neg = await one<{ n: string }>(c, 'select count(*) as n from stock_on_hand where bags < 0');
+      add('stock', 'No store shows negative stock', Number(neg.n) === 0, Number(neg.n) === 0 ? 'All stores at or above zero' : `${neg.n} product/store pair(s) below zero`, '/stock');
+
+      const days = await one<{ n: string; first: string | null }>(
+        c,
+        `select count(distinct e.business_date) as n, min(e.business_date)::text as first from journal_entries e
+          where e.status = 'posted' and e.business_date < $1
+            and not exists (select 1 from business_days b where b.business_date = e.business_date and b.status = 'locked')`,
+        [today]
+      );
+      add('days', 'Past days are closed', Number(days.n) === 0, Number(days.n) === 0 ? 'All closed' : `${days.n} day(s) not closed, from ${days.first}`, '/days');
+
+      if (app.deps.config.FBR_MODE !== 'off') {
+        const fbr = await one<{ n: string }>(c, `select count(*) as n from sale_invoices si left join fbr_submissions f on f.sale_invoice_id = si.id where f.id is null or f.status <> 'valid'`);
+        add('fbr', 'Every sale invoice is reported to FBR', Number(fbr.n) === 0, Number(fbr.n) === 0 ? 'All reported' : `${fbr.n} invoice(s) not reported`, '/fbr');
+      }
+      return { asOf: today, healthy: checks.every((x) => x.ok), checks };
+    })
+  );
+
+  // Any report on screen saved as a real Excel file (ZaraiPOS parity): the screen sends the columns and rows it shows.
+  app.post('/xlsx', { preHandler: requirePerm('reports.read', 'ledger.read', 'purchase.read', 'finance.read'), bodyLimit: 8 * 1024 * 1024 }, async (req, reply) => {
+    const b = z
+      .object({
+        title: z.string().trim().min(1).max(120),
+        sub: z.string().trim().max(300).nullish(),
+        columns: z.array(z.object({ key: z.string().max(60), label: z.string().max(80), money: z.boolean().optional(), num: z.boolean().optional() })).min(1).max(40),
+        rows: z.array(z.record(z.string(), z.unknown())).max(20000)
+      })
+      .parse(req.body);
+    const wb = new ExcelJS.Workbook();
+    wb.creator = 'AKB ERP';
+    const ws = wb.addWorksheet(b.title.slice(0, 31).replace(/[\\/?*[\]:]/g, ' '));
+    ws.addRow([b.title]).font = { bold: true, size: 14 };
+    ws.addRow([`${b.sub ? `${b.sub} · ` : ''}Saved ${app.today()} by ${req.user!.fullName ?? req.user!.username}`]).font = { italic: true, color: { argb: 'FF666666' } };
+    ws.addRow([]);
+    const head = ws.addRow(b.columns.map((c) => c.label));
+    head.font = { bold: true };
+    head.eachCell((cell) => { cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE8EEF5' } }; });
+    for (const r of b.rows) {
+      ws.addRow(b.columns.map((c) => {
+        const v = r[c.key];
+        if (v === null || v === undefined) return null;
+        if ((c.money || c.num) && typeof v !== 'object' && v !== '' && !Number.isNaN(Number(v))) return Number(v);
+        return typeof v === 'object' ? JSON.stringify(v) : String(v);
+      }));
+    }
+    b.columns.forEach((c, i) => {
+      const col = ws.getColumn(i + 1);
+      col.width = Math.min(45, Math.max(10, c.label.length + 2, ...b.rows.slice(0, 200).map((r) => String(r[c.key] ?? '').length + 2)));
+      if (c.money) col.numFmt = '#,##0.00;[Red]-#,##0.00';
+    });
+    ws.views = [{ state: 'frozen', ySplit: 4 }];
+    const buf = Buffer.from(await wb.xlsx.writeBuffer());
+    const name = b.title.replace(/[^A-Za-z0-9 -]/g, '').trim().replace(/\s+/g, '-').toLowerCase() || 'report';
+    return reply
+      .header('content-type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+      .header('content-disposition', `attachment; filename="${name}.xlsx"`)
+      .send(buf);
   });
 }

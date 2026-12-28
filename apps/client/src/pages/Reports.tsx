@@ -18,8 +18,20 @@ function cellText(c: Col, r: any): string {
   return String(v);
 }
 
-/** Save the rows shown as a CSV file (opens in Excel). Values are written as they come from the server. */
+// The Excel button reuses each report's CSV call: while it runs, saveCsv sends the same rows to the server for a real .xlsx.
+let exportAs: { title: string; sub: string } | null = null;
+
+/** Save the rows shown as a CSV file (opens in Excel), or as an Excel file when asked by the Excel button. */
 function saveCsv(name: string, cols: Col[], rows: any[]) {
+  if (exportAs) {
+    const { title, sub } = exportAs;
+    exportAs = null;
+    void api.postDownload('/api/reports/xlsx', {
+      title, sub, columns: cols.map((c) => ({ key: c.key, label: c.label, money: !!c.money, num: !!c.num })),
+      rows: rows.map((r) => Object.fromEntries(cols.map((c) => [c.key, r[c.key] ?? null])))
+    }, `${name}.xlsx`).catch((e) => alert(e instanceof Error ? e.message : String(e)));
+    return;
+  }
   const esc = (s: string) => (/[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s);
   const lines = [cols.map((c) => esc(c.label)).join(','), ...rows.map((r) => cols.map((c) => esc(cellText(c, r))).join(','))];
   const blob = new Blob(['﻿' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
@@ -83,6 +95,7 @@ function Frame({ title, sub, filters, csv, children }: { title: string; sub: str
     <>
       <PageHead kicker="Reports" title={title} sub={sub}>
         <Link to="/reports" className="btn">All reports</Link>
+        {csv && <button className="btn" onClick={() => { exportAs = { title, sub }; csv(); }}>Save as Excel</button>}
         {csv && <button className="btn" onClick={csv}>Save as CSV</button>}
         <button className="btn" onClick={() => window.print()}>Print</button>
       </PageHead>

@@ -5,6 +5,8 @@ import type { Db } from '../db.js';
 import { many, maybeOne, one } from '../db.js';
 import { audit } from '../lib/audit.js';
 import { forbidden, notFound, rule } from '../lib/errors.js';
+import { Amount } from '../lib/money.js';
+import { accountId, firmId, postEntry } from '../services/posting.js';
 
 const DateStr = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 
@@ -146,13 +148,76 @@ export async function stockRoutes(app: FastifyInstance) {
       many(
         c,
         `select g.*, b.code as branch_code, p.name_en as supplier_name, u.full_name as created_by_name,
-                (select sum(bags_received) from goods_receipt_lines l where l.gr_id = g.id)::bigint as bags
+                (select sum(bags_received) from goods_receipt_lines l where l.gr_id = g.id)::bigint as bags,
+                (select sum(bags_short) from goods_receipt_lines l where l.gr_id = g.id)::bigint as bags_short,
+                (select coalesce(sum(bags),0) from short_bag_recoveries r where r.gr_id = g.id)::bigint as bags_recovered,
+                (select coalesce(sum(amount),0) from short_bag_recoveries r where r.gr_id = g.id) as amount_recovered
            from goods_receipts g join branches b on b.id = g.branch_id
            left join parties p on p.id = g.supplier_id join users u on u.id = g.created_by
           order by g.business_date desc, g.id desc limit 300`
       )
     )
   );
+
+  // Short bags recovered from the transporter (ZaraiPOS parity): money into cash or bank, booked as a recovery.
+  app.get('/goods-receipts/:id/short-recoveries', { preHandler: requirePerm('stock.read') }, async (req) => {
+    const { id } = z.object({ id: z.string().regex(/^\d+$/) }).parse(req.params);
+    return app.read(req, (c) =>
+      many(
+        c,
+        `select r.recovery_no, r.business_date, r.bags, r.amount, coalesce(t.name_en, r.transporter_name) as transporter,
+                a.name as money_account_name, e.entry_no, r.note, u.full_name as created_by_name
+           from short_bag_recoveries r left join parties t on t.id = r.transporter_id join accounts a on a.id = r.money_account_id
+           join journal_entries e on e.id = r.journal_entry_id join users u on u.id = r.created_by
+          where r.gr_id = $1 order by r.id`,
+        [id]
+      )
+    );
+  });
+
+  app.post('/goods-receipts/:id/short-recoveries', { preHandler: requirePerm('voucher.create') }, async (req) => {
+    const { id } = z.object({ id: z.string().regex(/^\d+$/) }).parse(req.params);
+    const b = z
+      .object({
+        bags: z.number().int().positive(),
+        amount: Amount,
+        moneyAccountId: z.number().int(),
+        transporterId: z.number().int().nullish(),
+        transporterName: z.string().trim().max(120).nullish(),
+        businessDate: DateStr.optional(),
+        note: z.string().trim().max(300).nullish()
+      })
+      .parse(req.body);
+    if (!b.transporterId && !b.transporterName) throw rule('Name the transporter the bags are recovered from');
+    const date = b.businessDate ?? app.today();
+    return app.mutate(req, 'short_recoveries.create', async (c) => {
+      const gr = await maybeOne<{ gr_no: string; branch_id: number }>(c, 'select gr_no, branch_id from goods_receipts where id = $1', [id]);
+      if (!gr) throw notFound('Goods receipt');
+      const money = await maybeOne<{ control: string | null; firm_id: number | null }>(c, 'select control, firm_id from accounts where id = $1 and postable and active', [b.moneyAccountId]);
+      if (!money || !['cash', 'bank'].includes(money.control ?? '')) throw rule('Choose the cash or bank account the money came into');
+      const no = (await one<{ n: string }>(c, "select next_doc_no('SB', $1) as n", [date])).n;
+      let who = b.transporterName ?? null;
+      if (b.transporterId) who = (await one<{ name_en: string }>(c, 'select name_en from parties where id = $1', [b.transporterId])).name_en;
+      const e = await postEntry(c, {
+        firmId: money.firm_id ?? (await firmId(c, app.deps.config.FIRM_CODE)),
+        businessDate: date,
+        narration: `Short bags recovered ${no}: ${b.bags} bags on ${gr.gr_no} from ${who}`,
+        sourceType: 'short_bag_recovery', sourceId: no, docPrefix: money.control === 'bank' ? 'BRV' : 'CRV', createdBy: req.user!.id,
+        lines: [
+          { accountId: b.moneyAccountId, debit: b.amount, memo: no },
+          { accountId: await accountId(c, '4250'), credit: b.amount, branchId: gr.branch_id, memo: `${gr.gr_no} · ${b.bags} short bags` }
+        ]
+      });
+      const r = await one<{ id: string }>(
+        c,
+        `insert into short_bag_recoveries(recovery_no, gr_id, transporter_id, transporter_name, bags, amount, money_account_id, business_date, journal_entry_id, note, created_by)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) returning id`,
+        [no, id, b.transporterId ?? null, b.transporterId ? null : b.transporterName, b.bags, b.amount, b.moneyAccountId, date, e.id, b.note ?? null, req.user!.id]
+      );
+      await audit(c, req.user!.id, 'short_recovery', 'goods_receipt', gr.gr_no, { recoveryNo: no, bags: b.bags, amount: b.amount, transporter: who });
+      return { id: r.id, recoveryNo: no, entryNo: e.entryNo };
+    });
+  });
 
   // ---------------- Transfers ----------------
   const Transfer = z.object({

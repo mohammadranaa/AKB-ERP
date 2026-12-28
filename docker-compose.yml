@@ -42,6 +42,8 @@ services:
       TIMEZONE: ${TIMEZONE:-Asia/Karachi}
       CORS_ORIGINS: http://localhost:8080
       TRUST_PROXY: "true"
+      FBR_MODE: ${FBR_MODE:-off}
+      FBR_TOKEN: ${FBR_TOKEN:-}
 
   web:
     build:

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { api, qs } from '../lib/api';
-import { bags, d, dt, tons } from '../lib/format';
+import { bags, d, dt, rs, tons } from '../lib/format';
+import { amountInput, fromP, toP } from '../lib/money';
 import { useSession } from '../lib/session';
 import { Dialog, Empty, ErrorBox, Field, FormError, Loading, PageHead, Panel, Seg, useApi, useSubmitKey, useToast } from '../components/ui';
 import { KIND_LABEL, NewLocationDialog } from '../components/masters';
@@ -149,6 +150,7 @@ export function GoodsReceipts() {
   const { can } = useSession();
   const list = useApi(() => api.get('/api/stock/goods-receipts'), []);
   const [open, setOpen] = useState(false);
+  const [recover, setRecover] = useState<any>(null);
   return (
     <>
       <PageHead kicker="Distribution" title="Goods receipts" sub="Bags received from a company order into an AKB store, or recorded as held at the company warehouse / plant or at a customer warehouse (amanat).">
@@ -157,15 +159,75 @@ export function GoodsReceipts() {
       <Panel pad={false}>
         {list.loading && !list.data ? <Loading /> : list.error ? <ErrorBox error={list.error} /> : !list.data.length ? <Empty>No goods received yet.</Empty> : (
           <table className="t">
-            <thead><tr><th>GR</th><th>Date</th><th>Branch</th><th>Supplier</th><th>Company order</th><th>Truck</th><th className="num">Bags</th><th>By</th></tr></thead>
-            <tbody>{list.data.map((g: any) => (
-              <tr key={g.id}><td>{g.gr_no}</td><td>{d(g.business_date)}</td><td>{g.branch_code}</td><td>{g.supplier_name ?? '—'}</td><td>{g.company_order_ref ?? '—'}</td><td>{g.truck_no ?? '—'}</td><td className="num">{bags(g.bags)}</td><td className="small">{g.created_by_name}</td></tr>
-            ))}</tbody>
+            <thead><tr><th>GR</th><th>Date</th><th>Branch</th><th>Supplier</th><th>Company order</th><th>Truck</th><th className="num">Bags</th><th className="num">Short</th><th>By</th><th /></tr></thead>
+            <tbody>{list.data.map((g: any) => {
+              const short = Number(g.bags_short ?? 0);
+              const recovered = Number(g.bags_recovered ?? 0);
+              return (
+                <tr key={g.id}><td>{g.gr_no}</td><td>{d(g.business_date)}</td><td>{g.branch_code}</td><td>{g.supplier_name ?? '—'}</td><td>{g.company_order_ref ?? '—'}</td><td>{g.truck_no ?? '—'}</td><td className="num">{bags(g.bags)}</td>
+                  <td className="num">{short ? <>{short}{recovered ? <div className="small muted">{recovered} recovered · {rs(g.amount_recovered)}</div> : null}</> : '—'}</td>
+                  <td className="small">{g.created_by_name}</td>
+                  <td>{short > recovered && can('voucher.create') && <button className="btn btn-sm" onClick={() => setRecover(g)}>Recover from transporter</button>}</td>
+                </tr>
+              );
+            })}</tbody>
           </table>
         )}
       </Panel>
       {open && <ReceiveForm onClose={() => setOpen(false)} onDone={list.reload} />}
+      {recover && <ShortRecoveryForm gr={recover} onClose={() => setRecover(null)} onDone={list.reload} />}
     </>
+  );
+}
+
+function ShortRecoveryForm({ gr, onClose, onDone }: { gr: any; onClose: () => void; onDone: () => void }) {
+  const toast = useToast();
+  const key = useSubmitKey();
+  const left = Number(gr.bags_short) - Number(gr.bags_recovered);
+  const money = useApi(() => api.get('/api/money-accounts'), []);
+  const transporters = useApi(() => api.get('/api/parties?kind=transporter'), []);
+  const [f, setF] = useState({ bags: String(left), amount: '', moneyAccountId: '', transporterId: '', transporterName: '', note: '' });
+  const [err, setErr] = useState<unknown>(null);
+  const [busy, setBusy] = useState(false);
+  return (
+    <Dialog title={`Short bags on ${gr.gr_no}`} onClose={onClose}>
+      <div className="small muted" style={{ marginBottom: 8 }}>{left} short bag{left === 1 ? '' : 's'} not yet recovered. The money received is booked as a short-bag recovery.</div>
+      <div className="form-grid">
+        <Field label="Bags recovered"><input className="input num" value={f.bags} onChange={(e) => setF({ ...f, bags: e.target.value.replace(/\D/g, '') })} /></Field>
+        <Field label="Amount received (Rs)"><input className="input num" value={f.amount} onChange={(e) => setF({ ...f, amount: amountInput(e.target.value) })} /></Field>
+        <Field label="Received into">
+          <select className="input" value={f.moneyAccountId} onChange={(e) => setF({ ...f, moneyAccountId: e.target.value })}>
+            <option value="">Choose…</option>
+            {(money.data ?? []).map((a: any) => <option key={a.id} value={a.id}>{a.code} {a.name}</option>)}
+          </select>
+        </Field>
+        <Field label="Transporter">
+          <select className="input" value={f.transporterId} onChange={(e) => setF({ ...f, transporterId: e.target.value })}>
+            <option value="">Not in the list (type below)</option>
+            {(transporters.data ?? []).map((p: any) => <option key={p.id} value={p.id}>{p.name_en}</option>)}
+          </select>
+        </Field>
+        {!f.transporterId && <Field label="Transporter name"><input className="input" value={f.transporterName} onChange={(e) => setF({ ...f, transporterName: e.target.value })} /></Field>}
+        <Field label="Note (optional)"><input className="input" value={f.note} onChange={(e) => setF({ ...f, note: e.target.value })} /></Field>
+      </div>
+      <FormError error={err} />
+      <div className="dialog-actions">
+        <button className="btn" onClick={onClose}>Cancel</button>
+        <button className="btn btn-primary" disabled={busy || !Number(f.bags) || toP(f.amount) <= 0n || !f.moneyAccountId || (!f.transporterId && !f.transporterName.trim())} onClick={async () => {
+          setBusy(true);
+          setErr(null);
+          try {
+            const r = await api.post(`/api/stock/goods-receipts/${gr.id}/short-recoveries`, {
+              bags: Number(f.bags), amount: fromP(toP(f.amount)), moneyAccountId: Number(f.moneyAccountId),
+              transporterId: f.transporterId ? Number(f.transporterId) : null, transporterName: f.transporterId ? null : f.transporterName.trim(), note: f.note.trim() || null
+            }, key.key());
+            toast(`${r.recoveryNo} posted (${r.entryNo})`);
+            onDone();
+            onClose();
+          } catch (e) { setErr(e); } finally { setBusy(false); }
+        }}>Record recovery</button>
+      </div>
+    </Dialog>
   );
 }
 

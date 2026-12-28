@@ -10,6 +10,7 @@ import { ACC, accountId, firmId, postEntry, type PostingLine } from '../services
 import { createHash } from 'node:crypto';
 import { customerExposure } from './masters.js';
 import { recordMovement } from './stock.js';
+import { submitSaleInvoice } from './fbr.js';
 
 const DateStr = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 
@@ -500,7 +501,7 @@ export async function salesRoutes(app: FastifyInstance) {
     const b = DispatchInput.parse(req.body);
     const photos = b.photos.map((p) => ({ mime: p.mime, bytes: decodePhoto(p) }));
     const date = b.businessDate ?? app.today();
-    return app.mutate(req, 'dispatch.create', async (c) => {
+    const made = await app.mutate(req, 'dispatch.create', async (c) => {
       const og = await maybeOne<{
         status: string; terms: string; og_no: string; branch_id: number; customer_id: number; freight_by: string;
         customer_name: string; location_kind: string;
@@ -654,6 +655,15 @@ export async function salesRoutes(app: FastifyInstance) {
         invoiceId: inv.id, invoiceNo: inv.invoice_no
       };
     });
+    // Report the sale invoice to FBR straight away when digital invoicing is on. A failure never undoes the
+    // dispatch: the invoice waits on the FBR invoicing screen to be sent again.
+    if (config.FBR_MODE === 'off') return made;
+    try {
+      const fbr = await submitSaleInvoice(app, req, String(made.invoiceId));
+      return { ...made, fbr: { status: fbr.status, fbrInvoiceNo: fbr.fbrInvoiceNo ?? null, error: fbr.error ?? null } };
+    } catch (e) {
+      return { ...made, fbr: { status: 'error', fbrInvoiceNo: null, error: (e as Error).message } };
+    }
   });
 
   // Sales return against an OG (answer 38): bags come back into a store, the customer is credited at the OG rate,
@@ -986,7 +996,8 @@ export async function salesRoutes(app: FastifyInstance) {
       );
       // Where the customer's account stands with this OG: its value, what has been paid against it, what is left.
       const og = await one(c, 'select total_value, paid, outstanding, payment from og_status where og_id = $1', [inv.og_id]);
-      return { ...inv, lines, taxes, og };
+      const fbr = await maybeOne(c, 'select status, mode, fbr_invoice_no, fbr_dated, error from fbr_submissions where sale_invoice_id = $1', [id]);
+      return { ...inv, lines, taxes, og, fbr, fbrMode: config.FBR_MODE };
     });
   });
 }

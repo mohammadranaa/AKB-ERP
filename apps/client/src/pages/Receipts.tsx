@@ -108,6 +108,10 @@ export function NewReceipt() {
   const [err, setErr] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
   const [done, setDone] = useState<any>(null);
+  // A cheque is kept "in hand" until the bank clears it; only then does the customer's balance go down.
+  const [hold, setHold] = useState(true);
+  const [chequeDate, setChequeDate] = useState('');
+  const holding = mode === 'cheque' && hold;
 
   // ?party=ID preselects the customer (used from an OG's "Record receipt" action)
   useEffect(() => {
@@ -146,6 +150,24 @@ export function NewReceipt() {
     }
     setAlloc(next);
   };
+
+  if (done?.chequeRef) {
+    return (
+      <>
+        <PageHead kicker="Accounts" title={`Cheque ${done.chequeRef} in hand`} />
+        <Panel>
+          <div className="stack">
+            <div className="note note-green">{rs(amount)} cheque {instrumentNo} from {party.name_en} recorded. Nothing is posted until the bank clears it.</div>
+            <div className="small muted">Deposit it on the Cheques screen; when it clears, the receipt is posted and matched to the OGs you chose.</div>
+            <div className="row">
+              <button className="btn btn-primary" onClick={() => { setDone(null); setAmount(''); setInstr(''); setBank(''); setNote(''); setAlloc({}); key.renew(); }}>Another receipt</button>
+              <button className="btn" onClick={() => nav('/cheques')}>Cheques in hand</button>
+            </div>
+          </div>
+        </Panel>
+      </>
+    );
+  }
 
   if (done) {
     return (
@@ -194,15 +216,22 @@ export function NewReceipt() {
             <Seg value={mode} options={[['cheque', 'Cheque'], ['bank_transfer', 'Bank transfer'], ['online', 'Online'], ['cash', 'Cash']]} onChange={setMode} />
             <div className="form-grid">
               <Field label="Amount (Rs)"><input className="input num" inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value.replace(/[^\d.]/g, ''))} /></Field>
-              <Field label={mode === 'cash' ? 'Cash account' : 'Received into bank'}>
+              {!holding && <Field label={mode === 'cash' ? 'Cash account' : 'Received into bank'}>
                 <select className="input" value={accountId} onChange={(e) => setAccount(e.target.value ? Number(e.target.value) : '')}>
                   <option value="">Choose…</option>
                   {accChoices.map((a: any) => <option key={a.id} value={a.id}>{a.name}{a.account_no ? ` · ${a.account_no}` : ''}</option>)}
                 </select>
-              </Field>
+              </Field>}
               {mode !== 'cash' && <Field label={mode === 'cheque' ? 'Cheque number' : 'Transaction reference'}><input className="input" value={instrumentNo} onChange={(e) => setInstr(e.target.value)} /></Field>}
               {mode === 'cheque' && <Field label="Drawn on bank"><input className="input" value={drawerBank} onChange={(e) => setBank(e.target.value)} placeholder="e.g. HBL Sahiwal" /></Field>}
+              {holding && <Field label="Cheque date"><input type="date" className="input" value={chequeDate} onChange={(e) => setChequeDate(e.target.value)} /></Field>}
             </div>
+            {mode === 'cheque' && (
+              <label className="row small" style={{ gap: 8 }}>
+                <input type="checkbox" checked={hold} onChange={(e) => setHold(e.target.checked)} />
+                Keep as a cheque in hand until it clears (the customer's balance goes down on clearing). Untick only for a cheque already cleared.
+              </label>
+            )}
             {dup.length > 0 && (
               <div className="note note-amber">
                 Cheque {instrumentNo} has been entered before:
@@ -248,11 +277,21 @@ export function NewReceipt() {
       <div className="row" style={{ marginTop: 12, justifyContent: 'flex-end' }}>
         <button
           className="btn btn-primary"
-          disabled={busy || !party || !accountId || amountP <= 0n || advance < 0n || (mode !== 'cash' && !instrumentNo.trim()) || (mode === 'cheque' && !drawerBank.trim())}
+          disabled={busy || !party || (!accountId && !holding) || (holding && !chequeDate) || amountP <= 0n || advance < 0n || (mode !== 'cash' && !instrumentNo.trim()) || (mode === 'cheque' && !drawerBank.trim())}
           onClick={async () => {
             setBusy(true);
             setErr(null);
             try {
+              if (holding) {
+                const c = await api.post('/api/customer-cheques', {
+                  partyId: party.id, instrumentNo: instrumentNo.trim(), drawerBank: drawerBank.trim(), chequeDate, amount: fromP(amountP), note: note || null,
+                  allocations: Object.entries(alloc).filter(([, v]) => toP(v || '0') > 0n).map(([ogId, v]) => ({ ogId: Number(ogId), amount: fromP(toP(v)) }))
+                }, key.key());
+                key.renew();
+                toast(`${c.chequeRef} in hand`);
+                setDone(c);
+                return;
+              }
               const r = await api.post('/api/receipts', {
                 partyId: party.id, mode, accountId, amount: fromP(amountP),
                 instrumentNo: mode === 'cash' ? null : instrumentNo.trim(), drawerBank: mode === 'cheque' ? drawerBank.trim() : null, note: note || null,
@@ -264,7 +303,7 @@ export function NewReceipt() {
             } catch (e) { setErr(e); } finally { setBusy(false); }
           }}
         >
-          {busy ? 'Posting…' : 'Post receipt'}
+          {busy ? 'Saving…' : holding ? 'Record cheque in hand' : 'Post receipt'}
         </button>
       </div>
     </>

@@ -99,6 +99,23 @@ export const api = {
     if (!res.ok) throw new ApiError(res.status, 'Could not load the file');
     return URL.createObjectURL(await res.blob());
   },
+  /** POST a body and save the file that comes back (e.g. a report as Excel). */
+  async postDownload(p: string, body: unknown, filename: string) {
+    if (DEMO) throw new ApiError(403, 'Downloads are switched off in the demo copy.');
+    const headers: Record<string, string> = { 'content-type': 'application/json', 'idempotency-key': uuid() };
+    if (token) headers.authorization = `Bearer ${token}`;
+    const res = await fetch(BASE + p, { method: 'POST', headers, body: JSON.stringify(body) });
+    if (!res.ok) {
+      const d = await res.json().catch(() => null);
+      throw new ApiError(res.status, d?.message ?? 'Download failed');
+    }
+    const url = URL.createObjectURL(await res.blob());
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  },
   async download(p: string, filename: string) {
     if (DEMO) throw new ApiError(403, 'Downloads are switched off in the demo copy.');
     const res = await fetch(BASE + p, { headers: token ? { authorization: `Bearer ${token}` } : {} });

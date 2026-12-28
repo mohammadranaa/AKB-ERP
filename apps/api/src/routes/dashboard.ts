@@ -135,8 +135,78 @@ export async function dashboardRoutes(app: FastifyInstance) {
           where status = 'active' and kind = 'bg' and expiry_date between $1 and $1::date + 7`,
         [today]
       );
+      // Sales against the same stretch of the previous period (ZaraiPOS parity): today vs yesterday, this week vs last week
+      // to the same weekday, this month vs last month to the same day, this July–June year vs last year to the same date.
+      const periods = await many<{ period: string; cur_value: string; cur_bags: string; prev_value: string; prev_bags: string; cur_collected: string; prev_collected: string }>(
+        c,
+        `with p(period, cs, ce, ps, pe) as (values
+            ('today', $1::date, $1::date, $1::date - 1, $1::date - 1),
+            ('week',  date_trunc('week', $1::date)::date, $1::date, date_trunc('week', $1::date)::date - 7, $1::date - 7),
+            ('month', date_trunc('month', $1::date)::date, $1::date, (date_trunc('month', $1::date) - interval '1 month')::date,
+                      least(($1::date - interval '1 month')::date, (date_trunc('month', $1::date) - interval '1 day')::date)),
+            ('year',  make_date(case when extract(month from $1::date) >= 7 then extract(year from $1::date)::int else extract(year from $1::date)::int - 1 end, 7, 1),
+                      $1::date,
+                      make_date(case when extract(month from $1::date) >= 7 then extract(year from $1::date)::int - 1 else extract(year from $1::date)::int - 2 end, 7, 1),
+                      ($1::date - interval '1 year')::date)),
+          s as (select d.business_date, d.goods_value + d.freight_value - d.discount_value as value,
+                       (select sum(bags) from dispatch_lines dl where dl.dispatch_id = d.id) as bags from dispatches d
+                 where d.business_date >= $1::date - 800),
+          r as (select business_date, -amount as value, 0 as bags from og_adjustments where business_date >= $1::date - 800),
+          x as (select * from s union all select * from r),
+          col as (select business_date, amount from receipts where status = 'posted' and business_date >= $1::date - 800)
+         select p.period,
+                coalesce((select sum(value) from x where business_date between p.cs and p.ce), 0) as cur_value,
+                coalesce((select sum(bags) from x where business_date between p.cs and p.ce), 0) as cur_bags,
+                coalesce((select sum(value) from x where business_date between p.ps and p.pe), 0) as prev_value,
+                coalesce((select sum(bags) from x where business_date between p.ps and p.pe), 0) as prev_bags,
+                coalesce((select sum(amount) from col where business_date between p.cs and p.ce), 0) as cur_collected,
+                coalesce((select sum(amount) from col where business_date between p.ps and p.pe), 0) as prev_collected
+           from p`,
+        [today]
+      );
+      const topProducts = await many(
+        c,
+        `select pr.id, pr.name_en, sum(dl.bags)::bigint as bags, sum(dl.bags * ol.rate) as value
+           from dispatch_lines dl join dispatches d on d.id = dl.dispatch_id join og_lines ol on ol.id = dl.og_line_id join products pr on pr.id = dl.product_id
+          where date_trunc('month', d.business_date) = date_trunc('month', $1::date)
+          group by pr.id, pr.name_en order by bags desc limit 5`,
+        [today]
+      );
+      // Low stock: fewer than 7 days of the last 30 days' average dispatches left across all stores.
+      const lowStock = await many(
+        c,
+        `with sold as (select m.product_id, -sum(m.bags) / 30.0 as per_day from stock_movements m
+                        where m.kind = 'dispatch' and m.business_date > $1::date - 30 group by m.product_id),
+              oh as (select product_id, sum(bags) as bags from stock_on_hand group by product_id)
+         select pr.id, pr.name_en, coalesce(oh.bags, 0)::bigint as on_hand, round(sold.per_day, 1) as per_day,
+                round(coalesce(oh.bags, 0) / nullif(sold.per_day, 0), 1) as days_left
+           from sold join products pr on pr.id = sold.product_id left join oh on oh.product_id = sold.product_id
+          where sold.per_day > 0 and coalesce(oh.bags, 0) < sold.per_day * 7
+          order by days_left nulls first limit 10`,
+        [today]
+      );
+      const inHand = await one<{ count: string; amount: string; security_count: string; security_amount: string; transit: string; transit_count: string; fbr_unsent: string }>(
+        c,
+        `select (select count(*) from customer_cheques where kind = 'payment' and status in ('in_hand','deposited')) as count,
+                (select coalesce(sum(amount),0) from customer_cheques where kind = 'payment' and status in ('in_hand','deposited')) as amount,
+                (select count(*) from customer_cheques where kind = 'security' and status = 'in_hand') as security_count,
+                (select coalesce(sum(amount),0) from customer_cheques where kind = 'security' and status = 'in_hand') as security_amount,
+                (select coalesce(sum(amount),0) from cash_deposits where status = 'in_transit') as transit,
+                (select count(*) from cash_deposits where status = 'in_transit') as transit_count,
+                (select count(*) from sale_invoices si left join fbr_submissions f on f.sale_invoice_id = si.id
+                  where f.id is null or f.status <> 'valid') as fbr_unsent`
+      );
       return {
         asOf: today,
+        periods: periods.map((p) => ({
+          period: p.period, value: p.cur_value, bags: Number(p.cur_bags), prevValue: p.prev_value, prevBags: Number(p.prev_bags),
+          collected: p.cur_collected, prevCollected: p.prev_collected
+        })),
+        topProducts,
+        lowStock,
+        chequesInHand: { count: Number(inHand.count), amount: inHand.amount, securityCount: Number(inHand.security_count), securityAmount: inHand.security_amount },
+        cashInTransit: { count: Number(inHand.transit_count), amount: inHand.transit },
+        fbr: { mode: app.deps.config.FBR_MODE, unsent: Number(inHand.fbr_unsent) },
         tonnage: {
           booked: { todayTons: booked.today_tons, todayValue: booked.today_value, mtdTons: booked.mtd_tons, mtdValue: booked.mtd_value },
           unpurchased: { todayTons: booked.unp_today_tons, mtdTons: booked.unp_mtd_tons },

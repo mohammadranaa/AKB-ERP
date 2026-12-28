@@ -28,6 +28,13 @@ const Env = z.object({
     .enum(['true', 'false'])
     .default('false')
     .transform((v) => v === 'true'),
+  // FBR digital invoicing (PRAL DI API). off: nothing is sent. practice: invoices get a made-up "PRACTICE-" number
+  // and nothing leaves the server (for the trial and training). sandbox / production: sent to PRAL with FBR_TOKEN.
+  // Sending invoices to FBR is a legal duty for sales-tax-registered sellers; the owners switch it on.
+  FBR_MODE: z.enum(['off', 'practice', 'sandbox', 'production']).default('off'),
+  FBR_TOKEN: z.preprocess((v) => (v === '' ? undefined : v), z.string().min(20).optional()),
+  // Sandbox only: the PRAL test scenario the invoices are sent under (SN001 = goods at standard rate).
+  FBR_SCENARIO_ID: z.string().regex(/^SN0\d\d$/).default('SN001'),
   // true only when the API sits behind our own web server (Docker setup), so client IPs come from X-Forwarded-For.
   TRUST_PROXY: z
     .enum(['true', 'false'])
@@ -46,6 +53,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const cfg = parsed.data;
   if (cfg.NODE_ENV === 'production' && !cfg.REQUIRE_TOTP && !cfg.TRIAL_MODE) {
     throw new Error('REQUIRE_TOTP cannot be false in production (only a TRIAL_MODE practice system may switch it off)');
+  }
+  // The practice system shows FBR invoicing with made-up numbers unless told otherwise.
+  if (cfg.TRIAL_MODE && !env.FBR_MODE) cfg.FBR_MODE = 'practice';
+  if (cfg.TRIAL_MODE && (cfg.FBR_MODE === 'sandbox' || cfg.FBR_MODE === 'production')) {
+    throw new Error('A TRIAL_MODE practice system holds made-up data and must not send invoices to FBR (use FBR_MODE=practice)');
+  }
+  if ((cfg.FBR_MODE === 'sandbox' || cfg.FBR_MODE === 'production') && !cfg.FBR_TOKEN) {
+    throw new Error('FBR_MODE=sandbox or production needs FBR_TOKEN (the security token from PRAL / IRIS)');
   }
   return cfg;
 }

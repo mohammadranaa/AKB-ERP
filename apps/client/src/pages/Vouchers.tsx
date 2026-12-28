@@ -65,7 +65,7 @@ export function Vouchers() {
 }
 
 /** Search the party list by name or code (there are thousands, so no long dropdown). */
-function PartyPicker({ value, onChange, kinds, placeholder }: { value: any; onChange: (p: any) => void; kinds?: string[]; placeholder?: string }) {
+export function PartyPicker({ value, onChange, kinds, placeholder }: { value: any; onChange: (p: any) => void; kinds?: string[]; placeholder?: string }) {
   const [q, setQ] = useState('');
   const list = useApi(() => (q.trim().length >= 1 ? api.get(`/api/parties${qs({ q: q.trim(), active: 'true' })}`) : Promise.resolve([])), [q]);
   if (value) {
@@ -154,6 +154,7 @@ function NewVoucher() {
     if (!moneyId && moneyChoices.length === 1) setMoneyId(moneyChoices[0].id);
   }, [mode, accounts.data]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const [wht, setWht] = useState('');
   const allocating = kind === 'payment' && party?.kind === 'supplier';
   const orders = useApi(() => (allocating ? api.get(`/api/purchases/orders${qs({ supplierId: party.id, status: 'open' })}`) : Promise.resolve([])), [allocating, party?.id]);
   useEffect(() => {
@@ -174,10 +175,10 @@ function NewVoucher() {
   };
   const lineProblem = lines.some((l) => !l.accountId || toP(l.amount) <= 0n || (needsParty(l) && !l.party && !party));
   const refMissing = NEEDS_REF.has(mode) && !ref.trim();
-  const canPost = !busy && moneyId && total > 0n && !lineProblem && !refMissing && narration.trim().length >= 3 && allocated <= total;
+  const canPost = !busy && moneyId && total > 0n && !lineProblem && !refMissing && narration.trim().length >= 3 && allocated <= total && toP(wht) < total;
 
   const reset = () => {
-    setDone(null); setLines([blankLine()]); setAlloc({}); setProof(null); setRef(''); setNarration(''); key.renew();
+    setDone(null); setLines([blankLine()]); setAlloc({}); setWht(''); setProof(null); setRef(''); setNarration(''); key.renew();
   };
 
   if (done) {
@@ -299,6 +300,9 @@ function NewVoucher() {
                     </tbody>
                   </table>
                 )}
+                <Field label="Withholding tax kept back (optional)" hint={toP(wht) > 0n ? `The bank pays ${rs(fromP(total - toP(wht)), { keepZero: true })}; ${rs(fromP(toP(wht)))} is owed to FBR` : 'Deducted from the payment and deposited with FBR'}>
+                  <input className="input num" style={{ width: 160 }} inputMode="decimal" value={wht} onChange={(e) => setWht(amountInput(e.target.value))} />
+                </Field>
                 <div className="totals">
                   <div><span>Allocated to orders</span><strong>{rs(fromP(allocated), { keepZero: true })}</strong></div>
                   <div><span>{allocated > total ? 'Over-allocated' : 'Not allocated'}</span><strong style={allocated > total ? { color: 'var(--red-tx)' } : undefined}>{rs(fromP(total - allocated), { keepZero: true })}</strong></div>
@@ -320,7 +324,8 @@ function NewVoucher() {
               partyId: party?.id ?? null, narration: narration.trim(),
               lines: lines.map((l) => ({ accountId: Number(l.accountId), amount: fromP(toP(l.amount)), partyId: l.party?.id ?? null, memo: l.memo.trim() || null })),
               allocations: allocating ? Object.entries(alloc).filter(([, v]) => toP(v) > 0n).map(([id, v]) => ({ companyOrderId: Number(id), amount: fromP(toP(v)) })) : [],
-              attachment: proof ? { mime: proof.mime, data: proof.data } : null
+              attachment: proof ? { mime: proof.mime, data: proof.data } : null,
+              withholding: allocating && toP(wht) > 0n ? fromP(toP(wht)) : null
             }, key.key());
             toast(`${r.entryNo} posted`);
             setDone(r);

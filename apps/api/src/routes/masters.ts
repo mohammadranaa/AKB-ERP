@@ -109,7 +109,7 @@ export async function mastersRoutes(app: FastifyInstance) {
     return app.read(req, async (c) => {
       const rows = await many(
         c,
-        `select p.id, p.code, p.kind, p.name_en, p.name_ur, p.city, p.phone, p.credit_limit, p.credit_days,
+        `select p.id, p.code, p.kind, p.name_en, p.name_ur, p.city, p.phone, p.credit_limit, p.credit_days, p.tax_no, p.address, p.province, p.st_registered,
                 p.rep_user_id, u.full_name as rep_name, p.active, p.sale_point_id, sp.code as sale_point_code, sp.name_en as sale_point_name,
                 coalesce(r.balance, 0) as balance,
                 (select max(o.business_date) from ogs o where o.customer_id = p.id and o.status = 'approved') as last_order_date

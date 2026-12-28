@@ -4,7 +4,7 @@ Fertilizer distribution ERP for AKB Group (Pakistan). pnpm monorepo: `apps/api` 
 
 ## Rules that must not be broken
 - Never commit client data. `*.xlsx`, `*.xls`, `*.csv`, `data/`, `backups/`, `.env` are git-ignored; do not force-add them. Real files may be read locally only.
-- Do not send company data to any third-party service (AKB's own AWS account is the one agreed exception).
+- Do not send company data to any third-party service (AKB's own AWS account is the one agreed exception). FBR digital invoicing (a legal duty) sends sale invoices to FBR/PRAL only when the owners set `FBR_MODE=sandbox|production` on the real server; it is `off` by default and `practice` (nothing sent) on the trial. See `docs/FBR_DIGITAL_INVOICING.md`.
 - Never edit an applied migration; add a new numbered file. `pnpm migrate` refuses edited files. After adding one, run `node tools/embed-migrations.mjs` (a test fails if the embedded copy drifts).
 - Money is `numeric(18,2)` in the database and strings in TypeScript (`lib/money.ts` converts to paisa BigInt). Never use floating point for money.
 - Posted journal entries are immutable; corrections are reversals. Business rules live in the database (triggers in `003_ledger.sql`, `006_security.sql`); keep them there.

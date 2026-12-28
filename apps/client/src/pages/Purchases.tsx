@@ -787,7 +787,9 @@ export function CompanyLedger() {
         </select>
         <Seg value={tab} options={[['overview', 'Overview'], ['ledger', 'Ledger']]} onChange={setTab} />
         {can('voucher.create') && <Link className="btn" to={`/vouchers/new?kind=payment&party=${x.company.id}`}>Record payment</Link>}
+        {can('purchase.create') && <Link className="btn" to={`/purchases/returns?supplier=${x.company.id}`}>Return goods</Link>}
       </PageHead>
+      <AtlBar company={x.company} onSaved={c.reload} />
       <div className="grid4" style={{ marginBottom: 16 }}>
         <Kpi label={owed < 0n ? 'Advance with the company' : 'Owed to the company'} value={rsShort(fromP(owed < 0n ? -owed : owed))} />
         <Kpi label="Overdue" value={rsShort(fromP(overdue))} warn={overdue > 0n} sub="late payment brings markup and fines" />
@@ -818,6 +820,17 @@ export function CompanyLedger() {
               </table>
             )}
           </Panel>
+          {x.returns?.length > 0 && (
+            <Panel title="Goods returned to the company" pad={false}>
+              <table className="t">
+                <thead><tr><th>Return</th><th>Date</th><th>Product</th><th>From</th><th className="num">Bags</th><th className="num">Amount</th><th>Reason</th></tr></thead>
+                <tbody>{x.returns.map((r: any) => (
+                  <tr key={r.id}><td>{r.return_no}<div className="small muted">{r.entry_no}{r.order_no ? ` · ${r.order_no}` : ''}</div></td><td>{d(r.business_date)}</td><td>{r.product_name}</td><td>{r.branch_code}</td>
+                    <td className="num">{r.bags}</td><td className="num">{rs(r.amount)}</td><td className="small">{r.reason}</td></tr>
+                ))}</tbody>
+              </table>
+            </Panel>
+          )}
           <Panel title="Securities with this company" pad={false}>
             {!x.securities.length ? <Empty>No active securities.</Empty> : (
               <table className="t">
@@ -901,5 +914,31 @@ export function CompanyLedger() {
         </Panel>
       )}
     </>
+  );
+}
+
+/** The company's status on FBR's Active Taxpayers List: decides the withholding tax rate on payments to it. */
+function AtlBar({ company, onSaved }: { company: any; onSaved: () => void }) {
+  const { can } = useSession();
+  const toast = useToast();
+  const [busy, setBusy] = useState(false);
+  const status = company.atl_status as string | null;
+  const set = async (v: 'active' | 'inactive') => {
+    setBusy(true);
+    try { await api.put(`/api/purchases/companies/${company.id}/atl`, { status: v }); toast('ATL status saved'); onSaved(); } finally { setBusy(false); }
+  };
+  return (
+    <div className={`note ${status === 'active' ? 'note-green' : status === 'inactive' ? 'note-red' : 'note-amber'}`} style={{ marginBottom: 12, display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
+      <span>
+        FBR Active Taxpayers List: <strong>{status === 'active' ? 'on the list (filer)' : status === 'inactive' ? 'not on the list (non-filer rate)' : 'not checked'}</strong>
+        {company.atl_checked_on ? ` · checked ${d(company.atl_checked_on)}` : ''}
+      </span>
+      {(can('purchase.create') || can('finance.manage')) && (
+        <span className="row" style={{ gap: 6 }}>
+          <button className="btn btn-sm" disabled={busy} onClick={() => set('active')}>On the list</button>
+          <button className="btn btn-sm" disabled={busy} onClick={() => set('inactive')}>Not on the list</button>
+        </span>
+      )}
+    </div>
   );
 }

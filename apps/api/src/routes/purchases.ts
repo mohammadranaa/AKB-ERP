@@ -680,7 +680,7 @@ export async function purchaseRoutes(app: FastifyInstance) {
     const q = z.object({ firmId: z.coerce.number().int().optional(), from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional() }).parse(req.query);
     const today = app.today();
     return app.read(req, async (c) => {
-      const company = await maybeOne(c, "select id, code, name_en, city, phone, tax_no, active from parties where id = $1 and kind = 'supplier'", [id]);
+      const company = await maybeOne(c, "select id, code, name_en, city, phone, tax_no, active, atl_status, atl_checked_on from parties where id = $1 and kind = 'supplier'", [id]);
       if (!company) throw notFound('Company');
       const dealerCodes = (await dealerCodeCushions(c, id)).filter((d) => !q.firmId || d.firm_id === q.firmId);
       const securities = await many(
@@ -703,7 +703,7 @@ export async function purchaseRoutes(app: FastifyInstance) {
       const payments = await many(
         c,
         `select v.id, v.business_date, v.mode, v.reference_no, v.amount, e.entry_no, e.reversed_by is not null as reversed, fi.code as firm_code,
-                a.name as money_account_name,
+                a.name as money_account_name, v.withholding,
                 (select coalesce(sum(x.amount), 0) from company_payment_allocations x where x.voucher_id = v.id) as allocated
            from cash_vouchers v join journal_entries e on e.id = v.journal_entry_id join firms fi on fi.id = e.firm_id
            join accounts a on a.id = v.money_account_id
@@ -730,7 +730,101 @@ export async function purchaseRoutes(app: FastifyInstance) {
       );
       let owed = toPaisa(opening.balance);
       for (const l of ledger as { debit: string; credit: string }[]) owed += toPaisa(l.credit) - toPaisa(l.debit);
-      return { company, asOf: today, balance: fromPaisa(owed), dealerCodes, securities, orders, payments, opening: opening.balance, ledger };
+      const returns = await many(
+        c,
+        `select r.id, r.return_no, r.business_date, r.bags, r.rate, r.amount, r.reason, pr.name_en as product_name, b.code as branch_code,
+                o.order_no, e.entry_no
+           from purchase_returns r join products pr on pr.id = r.product_id join branches b on b.id = r.branch_id
+           left join company_orders o on o.id = r.company_order_id join journal_entries e on e.id = r.journal_entry_id
+          where r.supplier_id = $1 order by r.business_date desc, r.id desc limit 100`,
+        [id]
+      );
+      return { company, asOf: today, balance: fromPaisa(owed), dealerCodes, securities, orders, payments, opening: opening.balance, ledger, returns };
+    });
+  });
+
+  // The company's status on FBR's Active Taxpayers List decides the withholding tax rate on payments to it.
+  app.put('/companies/:id/atl', { preHandler: requirePerm('purchase.create', 'finance.manage') }, async (req) => {
+    const { id } = z.object({ id: z.coerce.number().int() }).parse(req.params);
+    const b = z.object({ status: z.enum(['active', 'inactive']), checkedOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional() }).parse(req.body);
+    return app.mutate(req, 'companies.atl', async (c) => {
+      const r = await maybeOne<{ code: string }>(
+        c, "update parties set atl_status = $2, atl_checked_on = $3 where id = $1 and kind = 'supplier' returning code", [id, b.status, b.checkedOn ?? app.today()]);
+      if (!r) throw notFound('Company');
+      await audit(c, req.user!.id, 'atl', 'party', r.code, b);
+      return { id, status: b.status };
+    });
+  });
+
+  // Goods returned to the company (ZaraiPOS parity): bags leave the store, the company's account is debited.
+  app.get('/returns', { preHandler: requirePerm('purchase.read') }, async (req) =>
+    app.read(req, (c) =>
+      many(
+        c,
+        `select r.id, r.return_no, r.business_date, r.bags, r.rate, r.amount, r.reason, sp.name_en as supplier_name, r.supplier_id,
+                pr.name_en as product_name, b.code as branch_code, o.order_no, e.entry_no, u.full_name as created_by_name
+           from purchase_returns r join parties sp on sp.id = r.supplier_id join products pr on pr.id = r.product_id
+           join branches b on b.id = r.branch_id left join company_orders o on o.id = r.company_order_id
+           join journal_entries e on e.id = r.journal_entry_id join users u on u.id = r.created_by
+          order by r.business_date desc, r.id desc limit 300`
+      )
+    )
+  );
+
+  app.post('/returns', { preHandler: requirePerm('purchase.create') }, async (req) => {
+    const b = z
+      .object({
+        supplierId: z.number().int(),
+        companyOrderId: z.number().int().nullish(),
+        branchId: z.number().int(),
+        productId: z.number().int(),
+        bags: z.number().int().positive(),
+        rate: Amount,
+        businessDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+        reason: z.string().trim().min(3).max(300)
+      })
+      .parse(req.body);
+    const date = b.businessDate ?? app.today();
+    return app.mutate(req, 'purchase_returns.create', async (c) => {
+      const sp = await maybeOne<{ name_en: string; kind: string }>(c, 'select name_en, kind from parties where id = $1', [b.supplierId]);
+      if (sp?.kind !== 'supplier') throw rule('Choose the company the goods go back to');
+      let fid = await firmId(c, config.FIRM_CODE);
+      if (b.companyOrderId) {
+        const o = await maybeOne<{ supplier_id: number; product_id: number; firm_id: number }>(c, 'select supplier_id, product_id, firm_id from company_orders where id = $1', [b.companyOrderId]);
+        if (!o) throw notFound('Company order');
+        if (o.supplier_id !== b.supplierId) throw rule('The order is with a different company');
+        if (o.product_id !== b.productId) throw rule('The order is for a different product');
+        fid = o.firm_id;
+      }
+      const loc = await maybeOne<{ kind: string; code: string }>(c, 'select kind, code from branches where id = $1 and active', [b.branchId]);
+      if (!loc || loc.kind === 'dealer') throw rule('Choose the store the bags leave');
+      const onHand = await maybeOne<{ bags: number }>(c, 'select bags from stock_on_hand where product_id = $1 and branch_id = $2', [b.productId, b.branchId]);
+      if ((onHand?.bags ?? 0) < b.bags) throw rule(`Only ${onHand?.bags ?? 0} bags of this product are in ${loc.code}`);
+      const amount = fromPaisa(toPaisa(b.rate) * BigInt(b.bags));
+      const no = (await one<{ n: string }>(c, "select next_doc_no('PRN', $1) as n", [date])).n;
+      const product = await one<{ name_en: string }>(c, 'select name_en from products where id = $1', [b.productId]);
+      const e = await postEntry(c, {
+        firmId: fid, businessDate: date,
+        narration: `Purchase return ${no}: ${b.bags} bags ${product.name_en} back to ${sp.name_en} (${b.reason})`,
+        sourceType: 'purchase_return', sourceId: no, createdBy: req.user!.id,
+        lines: [
+          { accountId: await accountId(c, ACC.payables), debit: amount, partyId: b.supplierId, memo: no },
+          { accountId: await accountId(c, ACC.purchases), credit: amount, branchId: b.branchId, memo: `${no} · ${b.bags} bags` }
+        ]
+      });
+      const r = await one<{ id: string }>(
+        c,
+        `insert into purchase_returns(return_no, supplier_id, company_order_id, branch_id, product_id, bags, rate, amount, business_date, reason, journal_entry_id, created_by)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) returning id`,
+        [no, b.supplierId, b.companyOrderId ?? null, b.branchId, b.productId, b.bags, b.rate, amount, date, b.reason, e.id, req.user!.id]
+      );
+      await c.query(
+        `insert into stock_movements(business_date, kind, product_id, branch_id, bags, ref_type, ref_id, note, created_by)
+         values ($1,'purchase_return',$2,$3,$4,'purchase_return',$5,$6,$7)`,
+        [date, b.productId, b.branchId, -b.bags, no, sp.name_en, req.user!.id]
+      );
+      await audit(c, req.user!.id, 'create', 'purchase_return', no, { ...b, amount, entryNo: e.entryNo });
+      return { id: r.id, returnNo: no, amount, entryNo: e.entryNo };
     });
   });
 }

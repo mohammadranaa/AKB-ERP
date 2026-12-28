@@ -18,10 +18,10 @@ const Pct = z
   .refine((v) => /^\d{1,3}(\.\d{1,4})?$/.test(v), 'A percentage with at most four decimals');
 const CreditDays = z.union([z.literal(0), z.literal(30), z.literal(45), z.literal(60), z.literal(90), z.literal(180)]);
 
-export const FACILITY_KINDS = ['bg_line', 'rf', 'cf', 'dcf', 'pledge', 'hypo', 'other'] as const;
-const FUNDED = new Set(['rf', 'cf', 'dcf', 'pledge']);
+export const FACILITY_KINDS = ['bg_line', 'rf', 'cf', 'dcf', 'pledge', 'hypo', 'card', 'other'] as const;
+const FUNDED = new Set(['rf', 'cf', 'dcf', 'pledge', 'card']);
 const FACILITY_LABEL: Record<string, string> = {
-  bg_line: 'BG line', rf: 'Running finance', cf: 'Cash finance', dcf: 'DCF', pledge: 'Pledge', hypo: 'Hypothecation', other: 'Facility'
+  bg_line: 'BG line', rf: 'Running finance', cf: 'Cash finance', dcf: 'DCF', pledge: 'Pledge', hypo: 'Hypothecation', card: 'Credit card', other: 'Facility'
 };
 const SECURITY_LABEL: Record<string, string> = { bg: 'BG', security_cheque: 'Security cheque', dcf: 'DCF', pledge: 'Pledge' };
 const CHARGE_ACCOUNT: Record<string, string> = {
@@ -64,7 +64,8 @@ function addPct(a: string | null, b: string | null): string | null {
 // Reminder schedule (answers 17 and 25)
 export interface Alert {
   key: string;
-  kind: 'security_expiry' | 'facility_expiry' | 'company_due' | 'dcf_due' | 'dealer_code_over' | 'facility_over' | 'security_over';
+  kind: 'security_expiry' | 'facility_expiry' | 'company_due' | 'dcf_due' | 'dealer_code_over' | 'facility_over' | 'security_over'
+    | 'card_due' | 'cheque_to_deposit' | 'atl_check';
   level: 'urgent' | 'warn' | 'info';
   remindToday: boolean;
   title: string;
@@ -220,6 +221,7 @@ const FacilityInput = z.object({
   kiborPct: Pct.nullish(),
   spreadPct: Pct.nullish(),
   bgCommissionPct: Pct.nullish(),
+  cardLast4: z.string().regex(/^\d{4}$/, 'The last 4 digits of the card').nullish(),
   terms: z.string().trim().max(2000).nullish()
 });
 const FacilityUpdate = FacilityInput.omit({ firmId: true, kind: true, sanctionedLimit: true }).extend({ active: z.boolean().default(true) });
@@ -249,8 +251,11 @@ const SecurityInput = z.object({
 const SecurityUpdate = SecurityInput.omit({ firmId: true, kind: true, supplierId: true, amount: true, dealerCodeId: true, issueDate: true, expiryDate: true });
 
 const EventInput = z.object({
-  kind: z.enum(['increase', 'decrease', 'transfer', 'renewed', 'margin_in', 'margin_out', 'returned', 'encashed', 'expired', 'cancelled', 'note']),
+  kind: z.enum(['increase', 'decrease', 'transfer', 'renewed', 'margin_in', 'margin_out', 'returned', 'encashed', 'expired', 'cancelled', 'note',
+                 'rolled_over', 'presented', 'bounced']),
   eventDate: DateStr.optional(),
+  newChequeNo: z.string().trim().max(40).nullish(),
+  newChequeDate: DateStr.nullish(),
   amount: Amount.nullish(),
   toDealerCodeId: z.number().int().nullish(),
   newExpiryDate: DateStr.nullish(),
@@ -425,10 +430,11 @@ export async function financeRoutes(app: FastifyInstance) {
       const r = await one<{ id: number }>(
         c,
         `insert into bank_facilities(firm_id, bank_id, kind, title, offer_letter_ref, sanctioned_limit, account_id, start_date, expiry_date,
-                                     tenor_days, kibor_pct, spread_pct, bg_commission_pct, terms, created_by)
-         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) returning id`,
+                                     tenor_days, kibor_pct, spread_pct, bg_commission_pct, terms, created_by, card_last4)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) returning id`,
         [b.firmId, b.bankId, b.kind, title, b.offerLetterRef ?? null, b.sanctionedLimit, accountIdNew, b.startDate ?? null, b.expiryDate ?? null,
-          b.tenorDays ?? null, b.kiborPct ?? null, b.spreadPct ?? null, b.bgCommissionPct ?? null, b.terms ?? null, req.user!.id]
+          b.tenorDays ?? null, b.kiborPct ?? null, b.spreadPct ?? null, b.bgCommissionPct ?? null, b.terms ?? null, req.user!.id,
+          b.kind === 'card' ? b.cardLast4 ?? null : null]
       );
       await c.query(
         'insert into facility_limit_changes(facility_id, effective_date, new_limit, note, created_by) values ($1,$2,$3,$4,$5)',
@@ -453,6 +459,46 @@ export async function financeRoutes(app: FastifyInstance) {
       );
       await audit(c, req.user!.id, 'update', 'bank_facility', id, { before, after: b });
       return { id };
+    });
+  });
+
+  // ---------------- Credit cards (ZaraiPOS parity) ----------------
+  // A card is a funded facility: spending is credited to its account, payments debit it. Each month's statement
+  // is recorded with its due date; paid = payments into the card account since the statement.
+  app.get('/cards', { preHandler: requirePerm('finance.read') }, async (req) =>
+    app.read(req, (c) =>
+      many(
+        c,
+        `select f.id, f.title, f.card_last4, f.sanctioned_limit, f.active, b.code as bank_code, fi.code as firm_code, f.account_id,
+                coalesce(ab.credit - ab.debit, 0) as owed,
+                f.sanctioned_limit - coalesce(ab.credit - ab.debit, 0) as available,
+                st.statement_date, st.amount as statement_amount, st.minimum_due, st.due_date,
+                coalesce((select sum(l.debit) from posted_lines l where l.account_id = f.account_id and l.business_date > st.statement_date), 0) as paid_since,
+                st.due_date - $1::date as days_to_due
+           from bank_facilities f join banks b on b.id = f.bank_id join firms fi on fi.id = f.firm_id
+           left join account_balances ab on ab.account_id = f.account_id
+           left join lateral (select * from card_statements s where s.facility_id = f.id order by s.statement_date desc limit 1) st on true
+          where f.kind = 'card' order by f.active desc, f.title`,
+        [app.today()]
+      )
+    )
+  );
+
+  app.post('/facilities/:id/statements', { preHandler: requirePerm('finance.manage') }, async (req) => {
+    const { id } = z.object({ id: z.coerce.number().int() }).parse(req.params);
+    const b = z
+      .object({ statementDate: DateStr, amount: AmountOrZero, minimumDue: AmountOrZero.default('0.00'), dueDate: DateStr, note: z.string().trim().max(300).nullish() })
+      .parse(req.body);
+    if (b.dueDate < b.statementDate) throw rule('The due date is before the statement date');
+    return app.mutate(req, 'cards.statement', async (c) => {
+      const r = await one<{ id: string }>(
+        c,
+        `insert into card_statements(facility_id, statement_date, amount, minimum_due, due_date, note, created_by)
+         values ($1,$2,$3,$4,$5,$6,$7) returning id`,
+        [id, b.statementDate, b.amount, b.minimumDue, b.dueDate, b.note ?? null, req.user!.id]
+      );
+      await audit(c, req.user!.id, 'statement', 'bank_facility', id, b);
+      return r;
     });
   });
 
@@ -803,13 +849,37 @@ export async function financeRoutes(app: FastifyInstance) {
         case 'note':
           if (!b.note) throw rule('Write the note');
           break;
+        // Security cheques (ZaraiPOS parity): a cheque replaced by a new one with a new date and amount,
+        // presented by the company for payment, or bounced.
+        case 'rolled_over': {
+          if (s.kind !== 'security_cheque') throw rule('Only security cheques are rolled over');
+          mustBeActive();
+          if (!b.newChequeDate) throw rule('Enter the new cheque date');
+          await c.query(
+            'update securities set bank_ref_no = coalesce($2, bank_ref_no), cheque_date = $3, amount = coalesce($4, amount) where id = $1',
+            [id, b.newChequeNo || null, b.newChequeDate, b.amount ?? null]
+          );
+          break;
+        }
+        case 'presented':
+          if (s.kind !== 'security_cheque') throw rule('Only security cheques are presented');
+          mustBeActive();
+          await c.query("update securities set status = 'encashed' where id = $1", [id]);
+          break;
+        case 'bounced':
+          if (s.kind !== 'security_cheque') throw rule('Only security cheques bounce');
+          if (!b.note) throw rule('Give the reason the cheque bounced');
+          if (!['active', 'encashed'].includes(s.status)) throw rule(`This security is already ${s.status}`);
+          await c.query("update securities set status = 'bounced' where id = $1", [id]);
+          break;
       }
       const ev = await one<{ id: string }>(
         c,
         `insert into security_events(security_id, kind, event_date, amount, from_dealer_code_id, to_dealer_code_id, new_expiry_date,
-                                     money_account_id, journal_entry_id, note, created_by)
-         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) returning id`,
-        [id, b.kind, date, b.amount ?? null, fromDc, toDc, b.newExpiryDate ?? null, b.moneyAccountId ?? null, journalId, b.note ?? null, req.user!.id]
+                                     money_account_id, journal_entry_id, note, created_by, new_amount, new_cheque_no, new_cheque_date)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) returning id`,
+        [id, b.kind, date, b.kind === 'rolled_over' ? null : b.amount ?? null, fromDc, toDc, b.newExpiryDate ?? null, b.moneyAccountId ?? null, journalId,
+         b.note ?? null, req.user!.id, b.kind === 'rolled_over' ? b.amount ?? null : null, b.newChequeNo || null, b.newChequeDate ?? null]
       );
       await audit(c, req.user!.id, b.kind, 'security', id, b);
       return { id: ev.id };
@@ -1145,6 +1215,62 @@ export async function buildAlerts(c: Db, today: string): Promise<Alert[]> {
       title: `${dc.supplier_name} ${dc.dealer_code}: claims are Rs ${formatPkr(fromPaisa(-toPaisa(dc.cushion)))} above its security`,
       detail: `Owed Rs ${formatPkr(dc.payable)} against securities of Rs ${formatPkr(dc.securities)}.`, date: null, daysLeft: null,
       amount: dc.payable, firm: dc.firm_code, link: `/purchases/companies/${dc.supplier_id}`
+    });
+  }
+  // Credit card statements due (ZaraiPOS parity).
+  const cards = await many<{ id: number; title: string; firm_code: string; due_date: string; amount: string; paid: string }>(
+    c,
+    `select f.id, f.title, fi.code as firm_code, to_char(st.due_date, 'YYYY-MM-DD') as due_date, st.amount,
+            coalesce((select sum(l.debit) from posted_lines l where l.account_id = f.account_id and l.business_date > st.statement_date), 0) as paid
+       from bank_facilities f join firms fi on fi.id = f.firm_id
+       join lateral (select * from card_statements s where s.facility_id = f.id order by s.statement_date desc limit 1) st on true
+      where f.kind = 'card' and f.active`
+  );
+  for (const cd of cards) {
+    const left = toPaisa(cd.amount) - toPaisa(cd.paid);
+    if (left <= 0n) continue;
+    const d = daysBetween(today, cd.due_date);
+    const r = paymentReminder(d);
+    if (!r) continue;
+    out.push({
+      key: `card-${cd.id}-${cd.due_date}`, kind: 'card_due', ...r,
+      title: d < 0 ? `${cd.title}: statement overdue by ${-d} days` : `${cd.title}: statement due in ${d} days`,
+      detail: `Rs ${formatPkr(fromPaisa(left))} still to pay on the statement.`, date: cd.due_date, daysLeft: d, amount: fromPaisa(left),
+      firm: cd.firm_code, link: '/finance/cards'
+    });
+  }
+  // Customers' cheques whose date has come: deposit them.
+  const due = await many<{ id: string; cheque_ref: string; instrument_no: string; party_name: string; cheque_date: string; amount: string; kind: string }>(
+    c,
+    `select q.id, q.cheque_ref, q.instrument_no, p.name_en as party_name, to_char(q.cheque_date, 'YYYY-MM-DD') as cheque_date, q.amount, q.kind
+       from customer_cheques q join parties p on p.id = q.party_id
+      where q.status = 'in_hand' and q.kind = 'payment' and q.cheque_date <= $1::date + 2`,
+    [today]
+  );
+  for (const q of due) {
+    const d = daysBetween(today, q.cheque_date);
+    out.push({
+      key: `chq-${q.id}`, kind: 'cheque_to_deposit', level: d < 0 ? 'urgent' : 'warn', remindToday: true,
+      title: `Deposit cheque ${q.instrument_no} from ${q.party_name}`,
+      detail: `${q.cheque_ref} · Rs ${formatPkr(q.amount)} · dated ${q.cheque_date}.`, date: q.cheque_date, daysLeft: d, amount: q.amount,
+      firm: null, link: '/cheques'
+    });
+  }
+  // Companies paid this year whose ATL status is unknown, inactive or not checked for 30 days (withholding tax).
+  const atl = await many<{ id: number; name_en: string; atl_status: string | null; atl_checked_on: string | null }>(
+    c,
+    `select p.id, p.name_en, p.atl_status, to_char(p.atl_checked_on, 'YYYY-MM-DD') as atl_checked_on from parties p
+      where p.kind = 'supplier' and p.active
+        and (p.atl_status is distinct from 'active' or p.atl_checked_on is null or p.atl_checked_on < $1::date - 30)`,
+    [today]
+  );
+  for (const p of atl) {
+    out.push({
+      key: `atl-${p.id}`, kind: 'atl_check', level: p.atl_status === 'inactive' ? 'warn' : 'info', remindToday: false,
+      title: p.atl_status === 'inactive' ? `${p.name_en} is not on FBR's Active Taxpayers List` : `Check ${p.name_en} on FBR's Active Taxpayers List`,
+      detail: p.atl_status === 'inactive' ? 'Withholding tax on payments is at the higher (non-filer) rate.' :
+        p.atl_checked_on ? `Last checked ${p.atl_checked_on}.` : 'Never checked.',
+      date: null, daysLeft: null, amount: null, firm: null, link: `/purchases/companies/${p.id}`
     });
   }
   const rank = { urgent: 0, warn: 1, info: 2 } as const;

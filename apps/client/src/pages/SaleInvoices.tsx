@@ -1,5 +1,6 @@
 // Sale invoices (EduSoft "Sale Invoice"): one per dispatch (truck), numbered SI, printed for the party.
 // Amounts come from the dispatch: goods at the OG rates, freight charged or credited, and taxes.
+import { FbrStamp } from './Fbr';
 import { useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { api, qs } from '../lib/api';
@@ -222,6 +223,7 @@ export function SaleInvoice() {
         <div className="small" style={{ marginTop: 12 }}>
           OG {x.og_no}: value {rs(x.og.total_value)}, received {rs(x.og.paid, { keepZero: true })}, balance {rs(x.og.outstanding, { keepZero: true })}.
         </div>
+        <FbrStamp fbr={x.fbr} mode={x.fbrMode} />
         <div className="row" style={{ marginTop: 56, justifyContent: 'space-between' }}>
           {['Prepared by', 'Checked by', 'Authorised signatory', "Party's signature"].map((s) => (
             <div key={s} style={{ borderTop: '1px solid var(--text)', paddingTop: 4, width: 150, textAlign: 'center' }} className="small">{s}</div>

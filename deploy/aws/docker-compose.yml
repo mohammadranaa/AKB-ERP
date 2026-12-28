@@ -72,6 +72,9 @@ services:
       CORS_ORIGINS: https://${DOMAIN:?missing in .env}
       FIRM_CODE: ${FIRM_CODE:-AKB}
       FIRM_NAME: ${FIRM_NAME:-AKB Group}
+      # FBR digital invoicing: off until the owners switch it on (docs/FBR_DIGITAL_INVOICING.md).
+      FBR_MODE: ${FBR_MODE:-off}
+      FBR_TOKEN: ${FBR_TOKEN:-}
     networks: [backend]
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:4000/health >/dev/null || exit 1"]

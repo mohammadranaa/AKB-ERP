@@ -9,19 +9,19 @@ import { useSession } from '../lib/session';
 import { Dialog, Empty, ErrorBox, Field, FormError, Kpi, Loading, PageHead, Panel, Seg, useApi, useSubmitKey, useToast } from '../components/ui';
 
 export const FACILITY_LABEL: Record<string, string> = {
-  bg_line: 'BG line', rf: 'Running finance (RF)', cf: 'Cash finance (CF)', dcf: 'DCF', pledge: 'Pledge', hypo: 'Hypothecation', other: 'Other'
+  bg_line: 'BG line', rf: 'Running finance (RF)', cf: 'Cash finance (CF)', dcf: 'DCF', pledge: 'Pledge', hypo: 'Hypothecation', card: 'Credit card', other: 'Other'
 };
 export const SECURITY_LABEL: Record<string, string> = { bg: 'BG', security_cheque: 'Security cheque', dcf: 'DCF', pledge: 'Pledge' };
-const STATUS_CLS: Record<string, string> = { active: 'chip-green', returned: '', expired: 'chip-red', encashed: 'chip-red', cancelled: '' };
+const STATUS_CLS: Record<string, string> = { active: 'chip-green', returned: '', expired: 'chip-red', encashed: 'chip-red', cancelled: '', bounced: 'chip-red' };
 const EVENT_LABEL: Record<string, string> = {
   issued: 'Issued', increase: 'Amount increased', decrease: 'Amount reduced', transfer: 'Funds moved to another dealer code', renewed: 'Renewed',
   margin_in: 'Margin placed', margin_out: 'Margin released', returned: 'Returned / taken back', encashed: 'Encashed by the company',
-  expired: 'Expired', cancelled: 'Cancelled', note: 'Note'
+  expired: 'Expired', cancelled: 'Cancelled', note: 'Note', rolled_over: 'Rolled over (new cheque)', presented: 'Presented by the company', bounced: 'Bounced'
 };
 export const CHARGE_LABEL: Record<string, string> = {
   bg_commission: 'BG commission', fed: 'FED', markup: 'Markup', handling: 'Handling charges', other: 'Other bank charges'
 };
-const FUNDED = ['rf', 'cf', 'dcf', 'pledge'];
+const FUNDED = ['rf', 'cf', 'dcf', 'pledge', 'card'];
 const CREDIT_DAYS: [string, string][] = [['', '—'], ['30', '30'], ['45', '45'], ['60', '60'], ['90', '90'], ['180', '180']];
 
 function addDays(date: string, n: number) {
@@ -269,9 +269,10 @@ function FacilityForm({ facility, onClose, onSaved }: { facility?: any; onClose:
         {!facility && <Field label="Sanctioned limit (Rs)"><input className="input num" value={f.sanctionedLimit} onChange={(e) => setF({ ...f, sanctionedLimit: amountInput(e.target.value) })} /></Field>}
         <Field label="Start date"><input type="date" className="input" value={f.startDate} onChange={s('startDate')} /></Field>
         <Field label="Expiry date" hint="Renewal reminders start two months before"><input type="date" className="input" value={f.expiryDate} onChange={s('expiryDate')} /></Field>
-        {(f.kind === 'dcf' || funded) && <Field label="Tenor (days)" hint="DCF: days until AKB repays the bank"><input className="input num" value={f.tenorDays} onChange={(e) => setF({ ...f, tenorDays: e.target.value.replace(/\D/g, '') })} /></Field>}
-        {funded && <Field label="3-month KIBOR (%)"><input className="input num" value={f.kiborPct} onChange={(e) => setF({ ...f, kiborPct: pctInput(e.target.value) })} /></Field>}
-        {funded && <Field label="Bank spread (%)"><input className="input num" value={f.spreadPct} onChange={(e) => setF({ ...f, spreadPct: pctInput(e.target.value) })} /></Field>}
+        {f.kind === 'card' && !facility && <Field label="Card number, last 4 digits"><input className="input num" maxLength={4} value={(f as any).cardLast4 ?? ''} onChange={(e) => setF({ ...f, cardLast4: e.target.value.replace(/\D/g, '').slice(0, 4) } as any)} /></Field>}
+        {(f.kind === 'dcf' || (funded && f.kind !== 'card')) && <Field label="Tenor (days)" hint="DCF: days until AKB repays the bank"><input className="input num" value={f.tenorDays} onChange={(e) => setF({ ...f, tenorDays: e.target.value.replace(/\D/g, '') })} /></Field>}
+        {funded && f.kind !== 'card' && <Field label="3-month KIBOR (%)"><input className="input num" value={f.kiborPct} onChange={(e) => setF({ ...f, kiborPct: pctInput(e.target.value) })} /></Field>}
+        {funded && f.kind !== 'card' && <Field label="Bank spread (%)"><input className="input num" value={f.spreadPct} onChange={(e) => setF({ ...f, spreadPct: pctInput(e.target.value) })} /></Field>}
         {f.kind === 'bg_line' && <Field label="BG commission (% a quarter)" hint="e.g. 0.2"><input className="input num" value={f.bgCommissionPct} onChange={(e) => setF({ ...f, bgCommissionPct: pctInput(e.target.value) })} /></Field>}
         {facility && <Field label="Status"><select className="input" value={f.active ? 'y' : 'n'} onChange={(e) => setF({ ...f, active: e.target.value === 'y' })}><option value="y">Active</option><option value="n">Closed</option></select></Field>}
       </div>
@@ -293,7 +294,7 @@ function FacilityForm({ facility, onClose, onSaved }: { facility?: any; onClose:
               toast('Facility saved');
               onSaved(facility.id);
             } else {
-              const r = await api.post('/api/finance/facilities', { ...body, firmId: Number(f.firmId), kind: f.kind, sanctionedLimit: fromP(toP(f.sanctionedLimit)) }, key.key());
+              const r = await api.post('/api/finance/facilities', { ...body, firmId: Number(f.firmId), kind: f.kind, sanctionedLimit: fromP(toP(f.sanctionedLimit)), cardLast4: f.kind === 'card' ? (f as any).cardLast4 || null : null }, key.key());
               toast('Facility added');
               onSaved(r.id);
             }
@@ -851,15 +852,19 @@ function EventForm({ security, onClose, onSaved }: { security: any; onClose: () 
   const codes = useApi(() => api.get('/api/purchases/dealer-codes'), []);
   const money = useApi(() => api.get('/api/money-accounts'), []);
   const active = security.status === 'active';
+  const cheque = security.kind === 'security_cheque';
   const kinds: [string, string][] = (active
     ? [['renewed', 'Renew'], ['increase', 'Increase'], ['decrease', 'Reduce'], ['transfer', 'Move to dealer code'], ['margin_in', 'Margin placed'],
-       ['margin_out', 'Margin released'], ['returned', 'Returned'], ['encashed', 'Encashed'], ['expired', 'Expired'], ['cancelled', 'Cancelled'], ['note', 'Note']]
-    : [['renewed', 'Renew'], ['margin_out', 'Margin released'], ...(security.status === 'expired' ? [['returned', 'Returned']] : []), ['note', 'Note']]) as [string, string][];
-  const [f, setF] = useState({ kind: kinds[0]![0], eventDate: me!.businessDate, amount: '', toDealerCodeId: '', newExpiryDate: '', moneyAccountId: '', note: '' });
+       ['margin_out', 'Margin released'], ['returned', 'Returned'], ['encashed', 'Encashed'], ['expired', 'Expired'], ['cancelled', 'Cancelled'],
+       ...(cheque ? [['rolled_over', 'Roll over'], ['presented', 'Presented'], ['bounced', 'Bounced']] : []), ['note', 'Note']]
+    : [['renewed', 'Renew'], ['margin_out', 'Margin released'], ...(security.status === 'expired' ? [['returned', 'Returned']] : []),
+       ...(cheque && security.status === 'encashed' ? [['bounced', 'Bounced']] : []), ['note', 'Note']]) as [string, string][];
+  const [f, setF] = useState({ kind: kinds[0]![0], eventDate: me!.businessDate, amount: '', toDealerCodeId: '', newExpiryDate: '', moneyAccountId: '', note: '', newChequeNo: '', newChequeDate: '' });
   const [err, setErr] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
   const needAmount = ['increase', 'decrease', 'margin_in', 'margin_out'].includes(f.kind);
-  const ok = (!needAmount || toP(f.amount) > 0n) && (f.kind !== 'transfer' || f.toDealerCodeId) && (f.kind !== 'renewed' || f.newExpiryDate) && (f.kind !== 'note' || f.note.trim());
+  const ok = (!needAmount || toP(f.amount) > 0n) && (f.kind !== 'transfer' || f.toDealerCodeId) && (f.kind !== 'renewed' || f.newExpiryDate)
+    && (!['note', 'bounced'].includes(f.kind) || f.note.trim()) && (f.kind !== 'rolled_over' || f.newChequeDate);
   return (
     <Dialog title={`Record change · ${SECURITY_LABEL[security.kind]} ${security.bank_ref_no ?? ''}`} onClose={onClose} wide>
       <div className="seg-wrap"><Seg value={f.kind} options={kinds} onChange={(v) => setF({ ...f, kind: v })} /></div>
@@ -874,6 +879,13 @@ function EventForm({ security, onClose, onSaved }: { security: any; onClose: () 
                 .map((c: any) => <option key={c.id} value={c.id}>{c.code} · {c.title}</option>)}
             </select>
           </Field>
+        )}
+        {f.kind === 'rolled_over' && (
+          <>
+            <Field label="New cheque number (if replaced)"><input className="input" value={f.newChequeNo} onChange={(e) => setF({ ...f, newChequeNo: e.target.value })} /></Field>
+            <Field label="New cheque date"><input type="date" className="input" value={f.newChequeDate} onChange={(e) => setF({ ...f, newChequeDate: e.target.value })} /></Field>
+            <Field label="New amount (optional)" hint={`Now ${rs(security.amount)}`}><input className="input num" value={f.amount} onChange={(e) => setF({ ...f, amount: amountInput(e.target.value) })} /></Field>
+          </>
         )}
         {f.kind === 'renewed' && <Field label="New expiry date"><input type="date" className="input" value={f.newExpiryDate} onChange={(e) => setF({ ...f, newExpiryDate: e.target.value })} /></Field>}
         {(f.kind === 'margin_in' || f.kind === 'margin_out') && (
@@ -894,7 +906,8 @@ function EventForm({ security, onClose, onSaved }: { security: any; onClose: () 
           setErr(null);
           try {
             await api.post(`/api/finance/securities/${security.id}/events`, {
-              kind: f.kind, eventDate: f.eventDate, amount: needAmount ? fromP(toP(f.amount)) : null, toDealerCodeId: f.toDealerCodeId ? Number(f.toDealerCodeId) : null,
+              kind: f.kind, eventDate: f.eventDate, amount: needAmount || (f.kind === 'rolled_over' && toP(f.amount) > 0n) ? fromP(toP(f.amount)) : null,
+              newChequeNo: f.newChequeNo.trim() || null, newChequeDate: f.newChequeDate || null, toDealerCodeId: f.toDealerCodeId ? Number(f.toDealerCodeId) : null,
               newExpiryDate: f.newExpiryDate || null, moneyAccountId: f.moneyAccountId ? Number(f.moneyAccountId) : null, note: f.note.trim() || null
             }, key.key());
             key.renew();

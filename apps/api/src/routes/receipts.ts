@@ -12,7 +12,7 @@ const DateStr = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 
 const Allocation = z.object({ ogId: z.number().int(), amount: Amount });
 
-const ReceiptInput = z.object({
+export const ReceiptInput = z.object({
   businessDate: DateStr.optional(),
   partyId: z.number().int(),
   mode: z.enum(['cash', 'bank_transfer', 'cheque', 'online']),
@@ -48,6 +48,55 @@ async function allocate(c: Db, receiptId: string, partyId: number, available: bi
   }
   if (total > available) throw rule(`Allocations total Rs ${formatPkr(total)} but only Rs ${formatPkr(available)} is available`);
   return total;
+}
+
+
+export type ReceiptBody = z.infer<typeof ReceiptInput>;
+
+/** Post a receipt (RV/BRV) and match it to OGs. Used by the Receipts screen and when a cheque in hand clears. */
+export async function postReceipt(c: Db, firmCode: string, b: ReceiptBody, date: string, userId: number) {
+  if (b.mode !== 'cash' && !b.instrumentNo) throw rule('Enter the cheque or transaction reference');
+  if (b.mode === 'cheque' && !b.drawerBank) throw rule('Enter the bank the cheque is drawn on');
+  const party = await maybeOne<{ name_en: string; kind: string; rep_user_id: number | null }>(
+    c,
+    'select name_en, kind, rep_user_id from parties where id = $1',
+    [b.partyId]
+  );
+  if (!party) throw notFound('Party');
+  const acct = await maybeOne<{ control: string | null; name: string }>(c, 'select control, name from accounts where id = $1', [b.accountId]);
+  if (!acct || !['cash', 'bank'].includes(acct.control ?? '')) throw rule('Choose a cash or bank account to receive into');
+  if (b.mode === 'cash' && acct.control !== 'cash') throw rule('Cash must be received into a cash account');
+  if (b.mode !== 'cash' && acct.control !== 'bank') throw rule('Cheques and transfers must be received into a bank account');
+
+  const fid = await firmId(c, firmCode);
+  const receiptNo = (await one<{ n: string }>(c, "select next_doc_no('RV', $1) as n", [date])).n;
+  const entry = await postEntry(c, {
+    firmId: fid,
+    businessDate: date,
+    narration: `Receipt ${receiptNo} from ${party.name_en}${b.instrumentNo ? ` · ${b.mode.replace('_', ' ')} ${b.instrumentNo}` : ' · cash'}`,
+    sourceType: 'receipt',
+    sourceId: receiptNo,
+    // Money into a bank is a bank receipt voucher (BRV); into cash, a cash receipt voucher (CRV).
+    docPrefix: acct.control === 'bank' ? 'BRV' : null,
+    createdBy: userId,
+    lines: [
+      { accountId: b.accountId, debit: b.amount, memo: receiptNo },
+      { accountId: await accountId(c, ACC.receivables), credit: b.amount, partyId: b.partyId, memo: receiptNo }
+    ]
+  });
+  const r = await one<{ id: string }>(
+    c,
+    `insert into receipts(receipt_no, business_date, party_id, mode, account_id, instrument_no, drawer_bank, amount, journal_entry_id, note, created_by, rep_user_id)
+     values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) returning id`,
+    [receiptNo, date, b.partyId, b.mode, b.accountId, b.instrumentNo ?? null, b.drawerBank ?? null, b.amount, entry.id, b.note ?? null, userId, party.rep_user_id]
+  );
+  const allocated = await allocate(c, r.id, b.partyId, toPaisa(b.amount), b.allocations, userId);
+  const advance = toPaisa(b.amount) - allocated;
+  await audit(c, userId, 'create', 'receipt', receiptNo, { party: b.partyId, amount: b.amount, mode: b.mode, allocations: b.allocations });
+  for (const a of b.allocations) {
+    await audit(c, userId, 'allocate', 'og', a.ogId, { receiptNo, amount: a.amount });
+  }
+  return { id: r.id, receiptNo, entryNo: entry.entryNo, allocated: fromPaisa(allocated), advance: fromPaisa(advance) };
 }
 
 export async function receiptRoutes(app: FastifyInstance) {
@@ -114,51 +163,7 @@ export async function receiptRoutes(app: FastifyInstance) {
 
   app.post('/receipts', { preHandler: requirePerm('receipt.create') }, async (req) => {
     const b = ReceiptInput.parse(req.body);
-    if (b.mode !== 'cash' && !b.instrumentNo) throw rule('Enter the cheque or transaction reference');
-    if (b.mode === 'cheque' && !b.drawerBank) throw rule('Enter the bank the cheque is drawn on');
-    const date = b.businessDate ?? app.today();
-    return app.mutate(req, 'receipts.create', async (c) => {
-      const party = await maybeOne<{ name_en: string; kind: string; rep_user_id: number | null }>(
-        c,
-        'select name_en, kind, rep_user_id from parties where id = $1',
-        [b.partyId]
-      );
-      if (!party) throw notFound('Party');
-      const acct = await maybeOne<{ control: string | null; name: string }>(c, 'select control, name from accounts where id = $1', [b.accountId]);
-      if (!acct || !['cash', 'bank'].includes(acct.control ?? '')) throw rule('Choose a cash or bank account to receive into');
-      if (b.mode === 'cash' && acct.control !== 'cash') throw rule('Cash must be received into a cash account');
-      if (b.mode !== 'cash' && acct.control !== 'bank') throw rule('Cheques and transfers must be received into a bank account');
-
-      const fid = await firmId(c, config.FIRM_CODE);
-      const receiptNo = (await one<{ n: string }>(c, "select next_doc_no('RV', $1) as n", [date])).n;
-      const entry = await postEntry(c, {
-        firmId: fid,
-        businessDate: date,
-        narration: `Receipt ${receiptNo} from ${party.name_en}${b.instrumentNo ? ` · ${b.mode.replace('_', ' ')} ${b.instrumentNo}` : ' · cash'}`,
-        sourceType: 'receipt',
-        sourceId: receiptNo,
-        // Money into a bank is a bank receipt voucher (BRV); into cash, a cash receipt voucher (CRV).
-        docPrefix: acct.control === 'bank' ? 'BRV' : null,
-        createdBy: req.user!.id,
-        lines: [
-          { accountId: b.accountId, debit: b.amount, memo: receiptNo },
-          { accountId: await accountId(c, ACC.receivables), credit: b.amount, partyId: b.partyId, memo: receiptNo }
-        ]
-      });
-      const r = await one<{ id: string }>(
-        c,
-        `insert into receipts(receipt_no, business_date, party_id, mode, account_id, instrument_no, drawer_bank, amount, journal_entry_id, note, created_by, rep_user_id)
-         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) returning id`,
-        [receiptNo, date, b.partyId, b.mode, b.accountId, b.instrumentNo ?? null, b.drawerBank ?? null, b.amount, entry.id, b.note ?? null, req.user!.id, party.rep_user_id]
-      );
-      const allocated = await allocate(c, r.id, b.partyId, toPaisa(b.amount), b.allocations, req.user!.id);
-      const advance = toPaisa(b.amount) - allocated;
-      await audit(c, req.user!.id, 'create', 'receipt', receiptNo, { party: b.partyId, amount: b.amount, mode: b.mode, allocations: b.allocations });
-      for (const a of b.allocations) {
-        await audit(c, req.user!.id, 'allocate', 'og', a.ogId, { receiptNo, amount: a.amount });
-      }
-      return { id: r.id, receiptNo, entryNo: entry.entryNo, allocated: fromPaisa(allocated), advance: fromPaisa(advance) };
-    });
+    return app.mutate(req, 'receipts.create', (c) => postReceipt(c, config.FIRM_CODE, b, b.businessDate ?? app.today(), req.user!.id));
   });
 
   // Allocate an unallocated remainder (an advance) to OGs later.

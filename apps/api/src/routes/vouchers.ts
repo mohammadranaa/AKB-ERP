@@ -40,7 +40,11 @@ const VoucherInput = z.object({
   lines: z.array(VoucherLine).min(1).max(50),
   /** Payments to a company can be allocated to its orders (an advance if the order is not yet invoiced). */
   allocations: z.array(z.object({ companyOrderId: z.number().int(), amount: Amount })).max(50).default([]),
-  attachment: Attachment.nullish()
+  attachment: Attachment.nullish(),
+  /** Withholding tax kept back from a payment to a company and owed to FBR (2350): the bank pays the rest. */
+  withholding: Amount.nullish(),
+  /** Expense category (and sub-category) the payment is booked under. */
+  expenseCategoryId: z.number().int().nullish()
 });
 
 const OpeningInput = z.object({
@@ -152,9 +156,11 @@ export async function voucherRoutes(app: FastifyInstance) {
                 p.name_en as party_name, a.code as money_account_code, a.name as money_account_name,
                 e.id as entry_id, e.entry_no, e.reversed_by is not null as reversed, u.full_name as created_by_name,
                 (select count(*) from voucher_attachments x where x.voucher_id = v.id)::int as attachments,
-                (select coalesce(sum(amount),0) from company_payment_allocations x where x.voucher_id = v.id) as allocated
+                (select coalesce(sum(amount),0) from company_payment_allocations x where x.voucher_id = v.id) as allocated,
+                v.withholding, v.expense_category_id, coalesce(pc.name || ' › ', '') || ec.name as expense_category
            from cash_vouchers v join accounts a on a.id = v.money_account_id join journal_entries e on e.id = v.journal_entry_id
            left join parties p on p.id = v.party_id join users u on u.id = v.created_by
+           left join expense_categories ec on ec.id = v.expense_category_id left join expense_categories pc on pc.id = ec.parent_id
           where ($1::text is null or v.kind = $1) and ($2::date is null or v.business_date >= $2)
             and ($3::date is null or v.business_date <= $3) and ($4::int is null or v.party_id = $4)
           order by v.business_date desc, v.id desc limit 500`,
@@ -257,6 +263,17 @@ export async function voucherRoutes(app: FastifyInstance) {
         });
       }
       const amount = fromPaisa(total);
+      const wht = b.withholding ? toPaisa(b.withholding) : 0n;
+      if (wht > 0n) {
+        if (b.kind !== 'payment' || party?.kind !== 'supplier') throw rule('Withholding tax is deducted on payments to a company');
+        if (wht >= total) throw rule('The withholding tax must be less than the payment');
+      }
+      if (b.expenseCategoryId) {
+        if (b.kind !== 'payment') throw rule('Expense categories are for payments');
+        const cat = await maybeOne<{ account_id: number; active: boolean }>(c, 'select account_id, active from expense_categories where id = $1', [b.expenseCategoryId]);
+        if (!cat?.active) throw rule('Choose an active expense category');
+        if (!b.lines.every((l) => l.accountId === cat.account_id)) throw rule('The expense lines must use the account of the chosen category');
+      }
       // The voucher belongs to the agency whose cash or bank account it uses.
       const fid = money.firm_id ?? (await firmId(c, config.FIRM_CODE));
       const ref = b.referenceNo ? ` (${b.mode.toUpperCase()} ${b.referenceNo})` : '';
@@ -270,14 +287,17 @@ export async function voucherRoutes(app: FastifyInstance) {
         createdBy: req.user!.id,
         lines: [
           ...lines,
-          { accountId: money.id, [b.kind === 'payment' ? 'credit' : 'debit']: amount, memo: party ? party.name_en : null }
+          { accountId: money.id, [b.kind === 'payment' ? 'credit' : 'debit']: fromPaisa(total - wht), memo: party ? party.name_en : null },
+          ...(wht > 0n ? [{ accountId: await accountId(c, '2350'), credit: fromPaisa(wht), memo: `Withholding tax deducted from ${party!.name_en}` }] : [])
         ]
       });
       const v = await one<{ id: string }>(
         c,
-        `insert into cash_vouchers(kind, business_date, money_account_id, mode, reference_no, party_id, narration, amount, journal_entry_id, created_by)
-         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning id`,
-        [b.kind, date, money.id, b.mode, b.referenceNo ?? null, party?.id ?? null, b.narration, amount, entry.id, req.user!.id]
+        `insert into cash_vouchers(kind, business_date, money_account_id, mode, reference_no, party_id, narration, amount, journal_entry_id, created_by,
+                                   withholding, expense_category_id)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) returning id`,
+        [b.kind, date, money.id, b.mode, b.referenceNo ?? null, party?.id ?? null, b.narration, amount, entry.id, req.user!.id,
+         fromPaisa(wht), b.expenseCategoryId ?? null]
       );
       if (b.allocations.length) {
         if (party?.kind !== 'supplier') throw rule('Only payments to a company can be allocated to company orders');
@@ -682,6 +702,83 @@ export async function moneyRoutes(app: FastifyInstance) {
       );
       await audit(c, req.user!.id, 'close_year', 'firm', b.firmId, { fiscalYear: b.fiscalYear, profit, entryNo: e.entryNo });
       return { entryNo: e.entryNo, profit };
+    });
+  });
+}
+
+// Expenses (ZaraiPOS parity): categories and sub-categories on payment vouchers, and the spending by category.
+export async function expenseRoutes(app: FastifyInstance) {
+  app.get('/expense-categories', { preHandler: requirePerm('voucher.create', 'ledger.read') }, async (req) =>
+    app.read(req, (c) =>
+      many(
+        c,
+        `select ec.id, ec.name, ec.parent_id, pc.name as parent_name, ec.account_id, a.code as account_code, a.name as account_name, ec.active
+           from expense_categories ec join accounts a on a.id = ec.account_id left join expense_categories pc on pc.id = ec.parent_id
+          order by coalesce(pc.name, ec.name), ec.parent_id nulls first, ec.name`
+      )
+    )
+  );
+
+  const Cat = z.object({
+    name: z.string().trim().min(2).max(80),
+    parentId: z.number().int().nullish(),
+    accountId: z.number().int().nullish(),
+    active: z.boolean().default(true)
+  });
+
+  app.post('/expense-categories', { preHandler: requirePerm('accounts.manage') }, async (req) => {
+    const b = Cat.parse(req.body);
+    return app.mutate(req, 'expense_categories.create', async (c) => {
+      let account = b.accountId ?? null;
+      if (b.parentId) {
+        const p = await maybeOne<{ account_id: number }>(c, 'select account_id from expense_categories where id = $1', [b.parentId]);
+        if (!p) throw notFound('Category');
+        account = account ?? p.account_id;
+      }
+      if (!account) throw rule('Choose the expense account this category is booked to');
+      const r = await one<{ id: number }>(
+        c, 'insert into expense_categories(name, parent_id, account_id, active) values ($1,$2,$3,$4) returning id', [b.name, b.parentId ?? null, account, b.active]);
+      await audit(c, req.user!.id, 'create', 'expense_category', r.id, b);
+      return r;
+    });
+  });
+
+  app.put('/expense-categories/:id', { preHandler: requirePerm('accounts.manage') }, async (req) => {
+    const { id } = z.object({ id: z.coerce.number().int() }).parse(req.params);
+    const b = Cat.parse(req.body);
+    return app.mutate(req, 'expense_categories.update', async (c) => {
+      const r = await maybeOne<{ id: number }>(
+        c, 'update expense_categories set name = $2, account_id = coalesce($3, account_id), active = $4 where id = $1 returning id', [id, b.name, b.accountId ?? null, b.active]);
+      if (!r) throw notFound('Category');
+      await audit(c, req.user!.id, 'update', 'expense_category', id, b);
+      return r;
+    });
+  });
+
+  app.get('/expenses', { preHandler: requirePerm('voucher.create', 'ledger.read') }, async (req) => {
+    const q = z.object({ from: DateStr, to: DateStr, categoryId: z.coerce.number().int().optional() }).parse(req.query);
+    return app.read(req, async (c) => {
+      const rows = await many(
+        c,
+        `select v.id, v.business_date, v.mode, v.reference_no, v.narration, v.amount, ma.name as paid_from,
+                coalesce(pc.name, ec.name) as category, case when pc.id is null then null else ec.name end as sub_category,
+                e.entry_no, e.reversed_by is not null as reversed, u.full_name as created_by_name
+           from cash_vouchers v join expense_categories ec on ec.id = v.expense_category_id left join expense_categories pc on pc.id = ec.parent_id
+           join accounts ma on ma.id = v.money_account_id join journal_entries e on e.id = v.journal_entry_id join users u on u.id = v.created_by
+          where v.business_date between $1 and $2 and ($3::int is null or ec.id = $3 or ec.parent_id = $3)
+          order by v.business_date desc, v.id desc limit 1000`,
+        [q.from, q.to, q.categoryId ?? null]
+      );
+      const byCategory = await many(
+        c,
+        `select coalesce(pc.name, ec.name) as category, count(*)::int as vouchers, sum(v.amount) as amount
+           from cash_vouchers v join expense_categories ec on ec.id = v.expense_category_id left join expense_categories pc on pc.id = ec.parent_id
+           join journal_entries e on e.id = v.journal_entry_id
+          where v.business_date between $1 and $2 and e.reversed_by is null
+          group by 1 order by 3 desc`,
+        [q.from, q.to]
+      );
+      return { rows, byCategory };
     });
   });
 }
